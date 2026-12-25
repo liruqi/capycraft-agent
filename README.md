@@ -192,7 +192,8 @@ python -W ignore cfg.py
 
 ## 配置（config.json）
 
-仓库根目录的 [`config.json`](config.json) 是唯一的环境配置文件；环境变量（兼容旧用法）优先级更高：
+仓库根目录的 [`config.json`](config.json) 是唯一的环境配置文件（路径、模型、按键）；环境变量（兼容旧用法）优先级更高。
+> 注意区分：`config.json` = **环境配置**；`farm.json` = `farm.py --config` 用的**单次运行参数**示例，两者无关。
 
 ```json
 {
