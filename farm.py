@@ -4,15 +4,13 @@
   1) 配置了任务/目标怪时先 OCR 目标框名字：不是任务怪 → Esc 清掉继续 Tab 找；
      Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
   2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（约每 0.6s 一次，≥1次/秒）
-  3) 姿态：每轮先看目标名字板相对屏幕中心的位置（名字板只在目标面朝镜头时显示）：
-     - 名字板在画面里但偏离中心 > 90px（怪在角色侧面）→ 右键拖拽把名字板转到屏幕中间 = 转身正对
-     - 按 1 连续 2 次没伤害（“太远了” / “必须面对目标”）→ reengage：
-         名字板偏离 → 转身正对；名字板居中 → 向前靠近（W）；
-         看不到名字板（怪在屁股后面）→ 原地小步右转转圈找 → 找到就正对；
-         整圈都没有 → 先按 S 后退一点再找 → 再前进找
-       连续修正 14 次仍打不到 → Esc 放弃并走开
-  4) 一旦进入战斗（目标掉血/自身掉血）就原地打、不再走动；战斗中若出现精英 add
-     （ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
+  3) 姿态：
+     - 还没进战斗时：名字板偏离中心 → 转身正对；按 1 没伤害 → reengage（转身/靠近/转圈找）
+     - 战斗中/被怪打之后：不再左右转身；还没打中过目标 → 边按 1 边按 S 后退（怪会追上来落到正面），
+       视野被树木/建筑/地形挡住时按住左键拖动鼠标调整镜头视角；
+       成功击中过目标后 → 停止后退、原地打（避免后退引更多怪）
+     - 连续修正 14 次仍打不到 → Esc 放弃并走开
+  4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 在怪死的位置右键拾取（多点位尝试）
   6) 脱战回血：没有活目标 / 不在战斗 / 不欠拾取 且 HP < 90% →
      变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
@@ -25,7 +23,8 @@
      - 配置了任务/目标怪（--quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
        读出目标怪刷新坐标，聚成区域，选离自己最近的区域，用地图坐标 OCR 导航走过去再找；
      - 没配置 → 随机方向往前跑一段再找（周围随机选择敌对目标）
-  9) 战斗中血量 <30% → 先逃跑保命；跑完脱战了由第 6 步回血
+  9) 战斗中血量 <30%：若目标 HP >90% → 按 NumLock 保持奔跑拉开距离，脱战（5s 没再掉血）后停下回血；
+     否则按原方式逃跑保命；跑完脱战了由第 6 步回血
 
 用法:
   python -W ignore farm.py --quest-id 6042 --max-seconds 1800
@@ -65,6 +64,7 @@ K_BACKWARD = cfg.key("backward")
 K_TURN_L = cfg.key("turn_left")
 K_TURN_R = cfg.key("turn_right")
 K_MAP = cfg.key("map")
+K_AUTORUN = cfg.key("autorun")
 K_ATTACK = cfg.key("attack")
 K_PULL = cfg.key("pull")
 K_TAB = cfg.key("target_nearest")
@@ -90,6 +90,10 @@ NO_DMG_DEADZONE = 50               # 目标不掉血时用更严格的“正对�
 MS_PER_PX_TURN = 0.7               # A/D 按键转向：名字板偏离屏幕中心 px × 0.7ms（约 0.085°/ms、屏幕约 13px/°）
 TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 时长）
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
+COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 S 后退的时长（怪会追到角色正面）
+COMBAT_BACK_PRESSES = 2            # 边退边打时每批按 1 的次数（少按几下，让后退更频繁）
+VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
+LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 FORM_KEYS = {"bear": cfg.hotkey("form_bear"), "cat": cfg.hotkey("form_cat")}   # 形态切换热键（默认 Ctrl+F1 熊 / Ctrl+F3 猎豹；再按一次取消形态 → 人形）
@@ -678,6 +682,30 @@ def rotate_cam(ch, lp, px, why="转向"):
     return _turn_hold(ch, lp, K_TURN_R if px > 0 else K_TURN_L, ms, why)
 
 
+def adjust_view(ch, lp, dx=0, dy=0):
+    """按住左键拖动鼠标调整镜头视角（只转镜头，不改变角色朝向）：
+    视野被树木/建筑/地形挡住，或卡住走不动时换个角度看目标/找路。"""
+    r = ch.drag(dx, dy, "left", CENTER_DESK[0], CENTER_DESK[1], 260)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "调整视角（左键拖拽）")
+        return False
+    time.sleep(0.35)
+    return True
+
+
+def combat_view_tweak(ch, lp, n):
+    """战斗中按 1 没伤害时，每隔一轮用左键拖拽调整镜头视角（视野被树木/建筑/地形遮挡时换角度看目标）。
+    n 为修正次数：奇数才动，4 个方向循环（抬高 → 右扫 → 俯视 → 左扫）。返回是否执行了调整。"""
+    if n % 2 != 1:
+        return False
+    step = (n // 2) % 4
+    dx, dy = [(0, VIEW_TWEAK), (VIEW_TWEAK, 0), (0, -VIEW_TWEAK), (-VIEW_TWEAK, 0)][step]
+    if adjust_view(ch, lp, dx, dy):
+        log("  视野可能被树木/建筑/地形遮挡 → 按住左键拖动鼠标调整视角（dx=%+d, dy=%+d）" % (dx, dy), lp)
+        return True
+    return False
+
+
 def face_bar(ch, lp, bar, rounds=4, deadzone=DEADZONE_X):
     """按 A/D 把目标名字板转到屏幕中间 = 角色转身正对目标。
     每轮转完重新测量名字板位置（闭环收敛，不依赖精确标定）。返回对正后的 bar；跟丢返回 None"""
@@ -999,6 +1027,58 @@ def flee(ch, lp, seconds=7.0, why="发现精英怪"):
     log("  逃跑结束（实际跑了 %.1fs）" % (ran / 1000.0), lp)
 
 
+def escape_by_running(ch, lp, max_wait=25.0):
+    """血量过低且目标几乎满血（打不过/危险）：Esc 清目标 → 按 NumLock 保持自动奔跑拉开距离 →
+    等脱战（最近一次掉血后 5s 没再掉血）→ 再按一次 NumLock 停下 → 交给主循环脱战回血。
+    返回是否确认脱战。"""
+    press_escape(ch, lp, "血量过低")
+    time.sleep(0.2)
+    ensure_fg(15, lp)
+    r = ch.key(K_AUTORUN)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "自动奔跑（NumLock）")
+        return False
+    log("  按 NumLock 自动奔跑拉开距离，等脱战（最近一次掉血后 5s 没掉血 = 脱战）...", lp)
+    last_hp = None
+    last_hurt = time.time()
+    t0 = time.time()
+    out = False
+    hp = 0.0
+    while time.time() - t0 < max_wait:
+        if pausectl.is_paused():
+            log("  ⏸ 自动任务已暂停 → 先停下自动奔跑", lp)
+            ch.key(K_AUTORUN)
+            paused_for = pausectl.wait_if_paused(lp, log)
+            t0 += paused_for
+            last_hurt += paused_for
+            ensure_fg(15, lp)
+            r = ch.key(K_AUTORUN)            # 恢复后继续奔跑
+            if not r.get("ok"):
+                fail_note(ch, r, lp, "恢复自动奔跑（NumLock）")
+            last_hp = None
+        time.sleep(1.2)
+        hp = hp_fraction(mn.grab())
+        if hp <= 0.02:
+            continue
+        if last_hp is not None and hp < last_hp - 0.012:
+            last_hurt = time.time()
+            log("  仍在被攻击（HP %.0f%% → %.0f%%）→ 继续奔跑" % (last_hp * 100, hp * 100), lp)
+        last_hp = hp
+        if time.time() - last_hurt >= 5.0:
+            out = True
+            break
+    ensure_fg(10, lp)
+    r = ch.key(K_AUTORUN)                    # 再按一次 NumLock 停止自动奔跑
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "停止自动奔跑（NumLock）")
+    if out:
+        log("  已脱战（HP %.0f%%）→ 停止奔跑，准备回血" % (hp * 100), lp)
+    else:
+        log("  %.0fs 内仍没确认脱战 → 先停止奔跑，交给主循环处理" % max_wait, lp)
+    time.sleep(0.3)
+    return out
+
+
 def leave_area(ch, lp, turn_ms=350, walk_ms=2000):
     """右转一点并往前走一段，离开当前这片怪（用于没选到任务怪 / 放弃够不到的目标）"""
     r = ch.hold(K_TURN_R, turn_ms)
@@ -1298,6 +1378,7 @@ def main():
     verified = None        # 当前目标是否已确认：None=未确认，True=已确认（或无需校验）
     verified_name = ""
     engaged = False        # 是否已进入战斗（打中过目标 / 自身掉过血）
+    hit_ok = False         # 当前目标是否已成功击中过（目标掉过血）；击中后战斗中停止后退，避免引更多怪
     hit_presses = 0        # 连续按 1 没对目标造成伤害的批次数（自己被怪打不算“有输出”）
     no_dmg_batches = 0     # 同上累计值；用于“目标不掉血 → 先排查朝向/距离”
     t_hp_min = 1.0
@@ -1371,10 +1452,18 @@ def main():
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
 
         # 血量过低且在战斗中 → 先逃跑保命（跑完脱战了下面的回血会接手）
+        # 若目标几乎满血（>90%）：硬拼明显不划算 → 按 NumLock 保持奔跑拉开距离，脱战后再回血；
+        # 否则沿用原逃跑（Esc 转身按住 W 跑一段）
         if hp > 0.02 and hp < 0.30 and (alive or was_fighting or in_combat):
-            log("血量过低 %.0f%% → 先逃跑（保命）" % (hp * 100), lp)
+            thp = target_hp_frac(im) if alive else 0.0
             im.save(os.path.join(HERE, "shots", "farm_lowhp.png"))
-            flee(ch, lp, 8.0, "血量过低")
+            if alive and thp > LOWHP_RUN_TARGET_HP:
+                log("血量过低 %.0f%% 且怪几乎满血（目标HP %.0f%%）→ NumLock 保持奔跑，脱战后再回血" % (
+                    hp * 100, thp * 100), lp)
+                escape_by_running(ch, lp)
+            else:
+                log("血量过低 %.0f%% → 先逃跑（保命）" % (hp * 100), lp)
+                flee(ch, lp, 8.0, "血量过低")
             verified = None
             was_fighting = False
             need_loot = False
@@ -1382,6 +1471,7 @@ def main():
             hit_presses = 0
             no_dmg_batches = 0
             engaged = False
+            hit_ok = False
             fix_n = 0
             face_streak = 0
             approach_n = 0
@@ -1439,6 +1529,7 @@ def main():
                     presses = 0
                     hit_presses = 0
                     engaged = False
+                    hit_ok = False
                     fix_n = 0
                     face_streak = 0
                     continue
@@ -1453,6 +1544,7 @@ def main():
                     presses = 0
                     hit_presses = 0
                     engaged = False
+                    hit_ok = False
                     fix_n = 0
                     face_streak = 0
                     continue
@@ -1466,6 +1558,7 @@ def main():
             fix_n = 0
             face_streak = 0
             engaged = False
+            hit_ok = False
             add_seen = []
             t_hp_min = target_hp_frac(im)
             p_hp_min = hp if hp > 0.02 else 1.0
@@ -1476,13 +1569,17 @@ def main():
             if bar:
                 last_bar = (bar[0], bar[1])
             # 目标偏向屏幕一侧（在角色侧面/身后）→ 先转身正对再拉怪，否则打不出伤害
+            # 已经进入战斗（正在被怪打）时不再左右转：留给战斗流程“边打边按 S 后退”
             bars0 = nv.find_enemy_bars(mn.grab())
             nb = (nearest_bar(bars0, last_bar, maxd=300) if last_bar else None) or (bars0[0] if bars0 else None)
             if nb is not None and abs(nb[0] - CENTER[0]) > DEADZONE_X:
-                nb2 = face_bar(ch, lp, nb)
-                if nb2 is not None:
-                    last_bar = (nb2[0], nb2[1])
-                    log("  ✓ 已转身正对目标（名字板 x %d → %d，屏幕中间）" % (nb[0], nb2[0]), lp)
+                if in_combat:
+                    log("  ! 正在被攻击 → 不再左右转身，直接反击（打不到时边打边按 S 后退）", lp)
+                else:
+                    nb2 = face_bar(ch, lp, nb)
+                    if nb2 is not None:
+                        last_bar = (nb2[0], nb2[1])
+                        log("  ✓ 已转身正对目标（名字板 x %d → %d，屏幕中间）" % (nb[0], nb2[0]), lp)
             log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%%s）→ 按 C 拉怪" % (
                 (" " + nm) if nm else "（未校验名字）", t_hp_min * 100,
                 "，非任务怪但被攻击先反击" if forced else ""), lp)
@@ -1494,9 +1591,11 @@ def main():
             time.sleep(0.5)
             continue
 
-        # 1) 已确认且活着的目标 → 正对目标后按 1 攻击；
-        #    怪在侧面/身后 → 转身正对；够不到 → 靠近；整圈看不到 → 转圈找 / 后退 / 前进；
-        #    进战斗后原地打不动；发现精英 add 直接跑
+        # 1) 已确认且活着的目标 → 按 1 攻击；
+        #    还没进战斗时：怪在侧面/身后 → 转身正对；够不到 → 靠近；
+        #    战斗中/被怪打之后：不再左右转身！还没打中过 → 边按 1 边按 S 后退（怪会追上来落到正面），
+        #    视野被树木/建筑/地形挡住时按住左键拖动鼠标调整视角；
+        #    一旦成功击中过目标 → 停止后退，原地打（避免后退引更多怪）；发现精英 add 直接跑
         if alive:
             was_fighting = True
             # 脱战回血/被怪打断后可能还是人形或熊：先变回猎豹再打
@@ -1508,10 +1607,11 @@ def main():
                     continue
                 log("  ! 变回猎豹失败（形态=%s，可能没法力）→ 先用当前形态打" % f2, lp)
             tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
+            in_fight = in_combat or engaged or hit_ok
             if tbar is not None:
                 last_bar = (tbar[0], tbar[1])
-                if abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
-                    # 怪在角色侧面/身后：名字板偏离屏幕中心 → 转身正对（否则没有伤害输出）
+                if not in_fight and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
+                    # 未进战斗时：怪在角色侧面/身后，名字板偏离屏幕中心 → 转身正对（否则拉怪/近身后打不出伤害）
                     face_streak += 1
                     nb = face_bar(ch, lp, tbar)
                     if nb is not None:
@@ -1525,8 +1625,18 @@ def main():
                     else:
                         log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
                     continue
-            presses += ATTACK_BATCH
-            if not press_one(ch, lp, ATTACK_BATCH, ATTACK_INTERVAL):
+            # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
+            # 每隔一轮用左键拖拽调整镜头视角（视野被树木/建筑/地形遮挡时换角度）
+            backpedal = in_fight and (not hit_ok)
+            if backpedal:
+                r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
+                if not r.get("ok"):
+                    fail_note(ch, r, lp, "战斗中后退：按 S ")
+                time.sleep(0.15)
+                combat_view_tweak(ch, lp, fix_n)
+            batch = COMBAT_BACK_PRESSES if backpedal else ATTACK_BATCH
+            presses += batch
+            if not press_one(ch, lp, batch, ATTACK_INTERVAL):
                 continue
             time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
             im2 = mn.grab()
@@ -1548,10 +1658,13 @@ def main():
                 p_hp_min = hp2
 
             if dropped:
+                if not hit_ok and no_dmg_batches > 0:
+                    log("  ✓ 已成功击中目标（目标HP %d%%）→ 停止后退，原地打（避免引更多怪）" % (t_hp2 * 100), lp)
                 if not engaged:
                     log("  ✓ 已进入战斗（目标HP %d%%%s）→ 原地打，不再走动" % (
                         t_hp2 * 100, ("，自身HP %d%%" % (hp2 * 100)) if hurt else ""), lp)
                 engaged = True
+                hit_ok = True
                 hit_presses = 0
                 no_dmg_batches = 0
                 fix_n = 0
@@ -1569,7 +1682,7 @@ def main():
                 no_dmg_batches += 1
                 if not engaged and hurt:
                     engaged = True
-                    log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 不急着逃，先排查朝向/距离" % (
+                    log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 已进入战斗：不左右转，边打边按 S 后退让怪追到正面" % (
                         t_hp2 * 100, hp2 * 100), lp)
 
             # 打不过才跑：只有在“确实持续打中目标”的前提下，比较掉血速度。
@@ -1592,6 +1705,7 @@ def main():
                     hit_presses = 0
                     no_dmg_batches = 0
                     engaged = False
+                    hit_ok = False
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
@@ -1613,6 +1727,7 @@ def main():
                 hit_presses = 0
                 no_dmg_batches = 0
                 engaged = False
+                hit_ok = False
                 fix_n = 0
                 face_streak = 0
                 approach_n = 0
@@ -1636,6 +1751,7 @@ def main():
                     hit_presses = 0
                     no_dmg_batches = 0
                     engaged = False
+                    hit_ok = False
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
@@ -1645,26 +1761,37 @@ def main():
                     fight_thp0 = None
                     continue
                 fix_n += 1
-                # 先分析是不是朝向问题：看目标名字板相对屏幕中心的位置
-                tb_now = (nearest_bar(bars2, last_bar, maxd=260) if last_bar else None) or (bars2[0] if bars2 else None)
-                if tb_now is not None:
-                    dx = tb_now[0] - CENTER[0]
-                    if abs(dx) > NO_DMG_DEADZONE:
-                        log("  目标没掉血 → 名字板偏%s %dpx，判断为朝向不对 → 转身直面目标（第 %d 次修正）" % (
-                            "右" if dx > 0 else "左", abs(dx), fix_n), lp)
-                    else:
-                        log("  目标没掉血 → 名字板已居中（朝向没问题）→ 可能太远/被挡 → 靠近或调整位置（第 %d 次修正）" % fix_n, lp)
+                if hit_ok:
+                    # 已击中过目标：战斗中不再后退（避免后退引更多怪），也不左右转 → 原地继续按 1；
+                    # 若视野被遮挡（树木/建筑/地形）→ 左键拖拽调整镜头视角
+                    log("  按 1 没伤害（目标HP %d%%）→ 已击中过目标：停止后退/转身，原地继续按 1（第 %d 次）" % (
+                        t_hp2 * 100, fix_n), lp)
+                    combat_view_tweak(ch, lp, fix_n)
+                elif in_combat or engaged:
+                    # 已进入战斗/正在被怪打，但还没打中过目标：不左右转，下一轮继续 S 后退 + 左键拖视角 + 按 1
+                    log("  按 1 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不左右转：继续边打边按 S 后退，让怪追到正面（第 %d 次）" % (
+                        t_hp2 * 100, hp2 * 100, fix_n), lp)
                 else:
-                    log("  目标没掉血 → 画面里看不到目标名字板（可能背对/侧对目标）→ 转身寻找并正对（第 %d 次修正）" % fix_n, lp)
-                nb, what = reengage(ch, lp, last_bar)
-                if nb:
-                    last_bar = nb
-                label = {"face": "朝向不对 → 已转身正对目标",
-                         "walk": "已正对但够不到 → 向前靠近",
-                         "turn": "视野里没目标名字板 → 转身找到并正对",
-                         "back": "跟丢目标 → 后退一点再找",
-                         "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
-                log("  按 1 没伤害（目标HP %d%%）→ %s" % (t_hp2 * 100, label), lp)
+                    # 还没进战斗、也没打中：可能是真的够不到/被挡 → 原逻辑：转身正对 / 靠近 / 转圈找
+                    tb_now = (nearest_bar(bars2, last_bar, maxd=260) if last_bar else None) or (bars2[0] if bars2 else None)
+                    if tb_now is not None:
+                        dx = tb_now[0] - CENTER[0]
+                        if abs(dx) > NO_DMG_DEADZONE:
+                            log("  目标没掉血 → 名字板偏%s %dpx，判断为朝向不对 → 转身直面目标（第 %d 次修正）" % (
+                                "右" if dx > 0 else "左", abs(dx), fix_n), lp)
+                        else:
+                            log("  目标没掉血 → 名字板已居中（朝向没问题）→ 可能太远/被挡 → 靠近或调整位置（第 %d 次修正）" % fix_n, lp)
+                    else:
+                        log("  目标没掉血 → 画面里看不到目标名字板（可能背对/侧对目标）→ 转身寻找并正对（第 %d 次修正）" % fix_n, lp)
+                    nb, what = reengage(ch, lp, last_bar)
+                    if nb:
+                        last_bar = nb
+                    label = {"face": "朝向不对 → 已转身正对目标",
+                             "walk": "已正对但够不到 → 向前靠近",
+                             "turn": "视野里没目标名字板 → 转身找到并正对",
+                             "back": "跟丢目标 → 后退一点再找",
+                             "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
+                    log("  按 1 没伤害（目标HP %d%%）→ %s" % (t_hp2 * 100, label), lp)
                 hit_presses = 0
             continue
 
@@ -1682,6 +1809,7 @@ def main():
             hit_presses = 0
             no_dmg_batches = 0
             engaged = False
+            hit_ok = False
             fix_n = 0
             face_streak = 0
             verified = None
@@ -1723,6 +1851,7 @@ def main():
                 presses = 0
                 hit_presses = 0
                 engaged = False
+                hit_ok = False
                 fix_n = 0
                 face_streak = 0
                 approach_n = 0
