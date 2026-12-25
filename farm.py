@@ -1,0 +1,1512 @@
+"""自动打怪 + 打完后右键拾取（支持指定任务 id / 目标怪名，自动去刷新点找怪）。
+
+逻辑（每轮循环）：
+  1) 配置了任务/目标怪时先 OCR 目标框名字：不是任务怪 → Esc 清掉继续 Tab 找；
+     Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
+  2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（约每 0.6s 一次，≥1次/秒）
+  3) 姿态：每轮先看目标名字板相对屏幕中心的位置（名字板只在目标面朝镜头时显示）：
+     - 名字板在画面里但偏离中心 > 90px（怪在角色侧面）→ 右键拖拽把名字板转到屏幕中间 = 转身正对
+     - 按 1 连续 2 次没伤害（“太远了” / “必须面对目标”）→ reengage：
+         名字板偏离 → 转身正对；名字板居中 → 向前靠近（W）；
+         看不到名字板（怪在屁股后面）→ 原地小步右转转圈找 → 找到就正对；
+         整圈都没有 → 先按 S 后退一点再找 → 再前进找
+       连续修正 14 次仍打不到 → Esc 放弃并走开
+  4) 一旦进入战斗（目标掉血/自身掉血）就原地打、不再走动；战斗中若出现精英 add
+     （ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
+  5) 刚打死（上一轮目标还在打，现在目标框空了）→ 在怪死的位置右键拾取（多点位尝试）
+  6) 脱战回血：没有活目标 / 不在战斗 / 不欠拾取 且 HP < 90% →
+     变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
+     → F1 选自己 → 按 2 → 等施法/GCD 结束 → 按 3 → 等生效，直到 HP≥90% 或被打断/没效果
+     → Esc 清目标 → 变回猎豹形态
+  7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
+  8) 整圈都没怪：
+     - 配置了任务/目标怪（--quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
+       读出目标怪刷新坐标，聚成区域，选离自己最近的区域，用地图坐标 OCR 导航走过去再找；
+     - 没配置 → 随机方向往前跑一段再找（周围随机选择敌对目标）
+  9) 战斗中血量 <30% → 先逃跑保命；跑完脱战了由第 6 步回血
+
+用法:
+  python -W ignore farm.py --quest-id 6042 --max-seconds 1800
+  python -W ignore farm.py --mob 毒性瘟疫蝙蝠 --mob 巨型瘟疫蝙蝠 --max-seconds 1800
+  python -W ignore farm.py --config farm.json --max-seconds 1800
+  python -W ignore farm.py --max-seconds 1200          # 无目标参数：周围随机找敌对目标
+  python -W ignore farm.py --quest-id 6042 --no-heal   # 关闭脱战回血
+"""
+import argparse
+import base64
+import difflib
+import io
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.request
+
+from PIL import Image
+
+import mapnav as mn
+import noca
+import navigate as nv
+import pfdb
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+
+CENTER = (646, 514)            # 客户区坐标（桌面 646,520）
+CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
+COORD_CROP = (600, 930, 780, 965)  # 客户区坐标：“玩家 x,y” 局部放大给模型读
+OCR_PROMPT = "只输出图中“玩家”后面的两个数字，用英文逗号分隔，如 81,59。不要输出其他内容。"
+PX_PER_DEG = 1.1               # 右键拖拽转向：~1.1° 每像素
+# 目标框（客户区坐标，实测自 1234x1023 客户区）：
+#   框体 x 258~373，y 83~109 是血条；顶部 y 79~92 是黄色怪物名
+TBAR = (260, 84, 372, 108)         # 目标框血条内部
+TBAR_FULL_W = 112                  # 血条满宽（像素）
+TNAME_CROP = (263, 77, 372, 95)    # 目标框顶部名字行
+NAME_PROMPT = "只输出图中的中文文字（一行），不要解释，不要输出其他内容。"
+LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
+PX_PER_DEG_VIEW = 0.068            # （旧）右键拖拽转向系数：已废弃，改用 A/D 按键转向
+DEADZONE_X = 90                    # 名字板离屏幕中心超过这么多像素 → 角色没正对目标，要转身
+MS_PER_PX_TURN = 0.7               # A/D 按键转向：名字板偏离屏幕中心 px × 0.7ms（约 0.085°/ms、屏幕约 13px/°）
+TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 时长）
+TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
+RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
+HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
+FORM_KEYS = {"bear": ["control", "f1"], "cat": ["control", "f3"]}   # F1 熊 F3 猎豹；再按一次取消形态 → 人形
+
+GW = None
+PID = HWND = RECT = VIS = None
+VX = VY = VW = VH = 0
+
+
+def log(msg, lp=None):
+    line = time.strftime("%H:%M:%S ") + msg
+    print(line, flush=True)
+    if lp:
+        with open(lp, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def desk(x, y):
+    """客户区坐标 → desktop_px"""
+    return int(VX + x), int(VY + y)
+
+
+# ---------------- 画面检测 ----------------
+
+def hp_fraction(im):
+    """玩家头像框血量比例：动态找左上角最靠上的橙色血条（不依赖固定坐标）。
+    血条中间有分隔线和“xx%”文字，所以按行统计橙色像素找血条带，取每行橙色最左/最右的中位数
+    作为填充段；向右扫描到灰色边框列作为血条右端。"""
+    im = im.convert("RGB")
+    px = im.load()
+    W, H = im.size
+
+    def orange(c):
+        r, g, b = c
+        return r > 140 and 45 < g < 190 and b < 80 and r - g > 28
+
+    rows = []
+    for y in range(48, min(135, H)):
+        xs = [x for x in range(60, min(245, W)) if orange(px[x, y])]
+        if len(xs) >= 35:
+            rows.append((y, xs))
+    if not rows:
+        return 0.0
+    bands = []
+    cur = [rows[0]]
+    for r in rows[1:]:
+        if r[0] - cur[-1][0] <= 2:
+            cur.append(r)
+        else:
+            bands.append(cur)
+            cur = [r]
+    bands.append(cur)
+    band = bands[0]          # 最靠上的橙色带 = 玩家血条
+    mins = sorted(min(xs) for _, xs in band)
+    maxs = sorted(max(xs) for _, xs in band)
+    x0 = mins[len(mins) // 2]
+    x1 = maxs[len(maxs) // 2]
+    clean_ys = [y for y, xs in band if max(xs) <= x1 + 3] or [y for y, _ in band]
+    xe = x1
+    for x in range(x1 + 1, min(x0 + 300, W)):
+        col = [px[x, y] for y in clean_ys]
+        grey = sum(1 for c in col if max(c) - min(c) < 26 and 90 < max(c) < 215)
+        if grey >= max(2, len(col) // 2):
+            xe = x - 1
+            break
+        xe = x
+    if xe <= x0:
+        return 0.0
+    return round(min(1.0, (x1 - x0 + 1) / (xe - x0 + 1)), 2)
+
+
+def target_hp_frac(im):
+    """目标框血条剩余比例（纯红填充的水平跨度 / 满宽）；没选中目标或目标死亡 ≈ 0。
+    注意：真实血条填充是纯红（g、b 都 ≈0，如 (120,0,0)/(209,0,0)）；
+    没选中目标时 TBAR 区域露出的是东瘟疫红褐色地形 (104,55,29)（g≈55、b≈30），
+    旧判定 g<70、b<70 会把地形当成满血血条 → 误判“已选中目标”，必须卡 g、b <= 25。"""
+    reg = im.convert("RGB").crop(TBAR)
+    px = reg.load()
+    cols = {}
+    for y in range(reg.height):
+        for x in range(reg.width):
+            r, g, b = px[x, y]
+            if r >= 85 and g <= 25 and b <= 25 and r - g >= 60:
+                cols.setdefault(y, []).append(x)
+    rows = [ys for ys in cols.values() if len(ys) >= 2]
+    if len(rows) < 2:                 # 至少 2 行有红像素才算血条填充
+        return 0.0
+    xs = [x for ys in rows for x in ys]
+    return round(min(1.0, (max(xs) - min(xs) + 1) / float(TBAR_FULL_W)), 3)
+
+
+def target_alive(im):
+    """目标框血条是否还有红色填充（有选中目标且没死）"""
+    return target_hp_frac(im) >= 0.03
+
+
+def target_name_pixels(im, box=TNAME_CROP):
+    """目标框名字行里的黄色文字像素数：选中目标时约 250~600（黄色怪物名），
+    没选中目标/名字行被地形占据时 ≈ 0（此时 OCR 会瞎编，如“2025年4月10日”）"""
+    px = im.convert("RGB").load()
+    W, H = im.size
+    n = 0
+    for y in range(box[1], min(box[3], H)):
+        for x in range(box[0], min(box[2], W)):
+            r, g, b = px[x, y]
+            if r > 150 and g > 100 and b < 110 and (r - b) > 90:
+                n += 1
+    return n
+
+
+def bar_text_count(im):
+    return nv.bar_text_count(im)
+
+
+def map_open(im):
+    """世界地图是否打开（羊皮纸 + 底栏坐标文字，见 navigate.map_open）"""
+    return nv.map_open(im)
+
+
+# ---------------- NOCA 动作封装 ----------------
+
+def right_click(ch, x, y):
+    return ch.call("/mouse/click", {"target": {"point": {"space": "desktop_px", "x": int(x), "y": int(y)}},
+                                    "button": "right", "count": 1})
+
+
+def ensure_fg(max_wait=180, lp=None):
+    """游戏窗口不在前台（被别的窗口抢了焦点）时等待并定期尝试切回游戏窗口，最多 max_wait 秒。返回是否在前台"""
+    t0 = time.time()
+    said = False
+    last_try = 0.0
+    while noca.foreground()[0] != HWND:
+        if not said:
+            log("  游戏窗口不在前台（切到了别的窗口），等待/尝试切回...", lp)
+            said = True
+        if time.time() - t0 > max_wait:
+            return False
+        now = time.time()
+        if now - last_try >= 2.0:
+            last_try = now
+            try:
+                noca.focus_window(HWND)
+            except Exception:
+                pass
+        time.sleep(0.5)
+    if said:
+        log("  游戏窗口已回到前台，继续", lp)
+    return True
+
+
+def fail_note(ch, r, lp=None, what="动作"):
+    """NOCA 动作失败后的处理：只是“游戏窗口不在前台”时动作没发出去、state 仍有效，
+    不要清空 state 重新截图（NOCA 截图刷新要 ~4s）；其他错误才重置状态。返回是否值得重试"""
+    if r.get("error") == "not_foreground":
+        return True
+    log("  %s失败: %s" % (what, str(r)[:80]), lp)
+    ch.state = None
+    ch.refresh()
+    return False
+
+
+# ---------------- 地图 / 坐标 OCR ----------------
+
+def open_map(ch, lp, wait_s=3.5):
+    """确保地图打开且底栏坐标文字已出现。返回截图或 None"""
+    im = mn.grab()
+    if map_open(im):
+        return im
+    r = ch.key("m")
+    if not r.get("ok"):
+        log("  按 M 失败: %s" % str(r)[:80], lp)
+        ch.state = None
+        ch.refresh()
+        time.sleep(0.4)
+        return None
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        time.sleep(0.25)
+        im = mn.grab()
+        if map_open(im):
+            return im
+    return None
+
+
+def close_map(ch, lp, wait_s=1.8):
+    """确保地图关闭（底栏文字消失），最多按两次 M"""
+    for _ in range(2):
+        im = mn.grab()
+        if not map_open(im):
+            return True
+        r = ch.key("m")
+        if not r.get("ok"):
+            log("  关图按 M 失败: %s" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.4)
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            time.sleep(0.22)
+            if not map_open(mn.grab()):
+                return True
+    return not map_open(mn.grab())
+
+
+def ocr_player_coords(im, lp):
+    """读地图底栏“玩家 x,y”，返回 (x, y) 或 None"""
+    try:
+        c = im.convert("RGB").crop(COORD_CROP)
+        c = c.resize((c.width * 3, c.height * 3), Image.LANCZOS)
+        buf = io.BytesIO()
+        c.save(buf, "PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = {"model": MODEL,
+                   "messages": [{"role": "user", "content": OCR_PROMPT, "images": [b64]}],
+                   "stream": False, "options": {"temperature": 0, "num_ctx": 512, "num_predict": 12}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
+    except Exception as e:
+        log("  坐标 OCR 失败: %s" % str(e)[:80], lp)
+        return None
+    m = re.search(r"(\d{1,3})\s*[,，]\s*(\d{1,3})", txt)
+    if not m:
+        log("  坐标 OCR 未读出: %r" % txt[:30], lp)
+        return None
+    x, y = int(m.group(1)), int(m.group(2))
+    if not (0 <= x <= 100 and 0 <= y <= 100):
+        return None
+    return x, y
+
+
+def read_position(ch, lp):
+    """开图 → 读玩家坐标 → 关图。返回 (x, y) 或 None"""
+    im = open_map(ch, lp)
+    if im is None:
+        return None
+    pos = ocr_player_coords(im, lp)
+    close_map(ch, lp)
+    return pos
+
+
+# ---------------- 拾取 ----------------
+
+def loot_points(anchor):
+    """尸体可能的屏幕位置（客户区坐标）：最后看到的血条位置下方 + 屏幕中心附近"""
+    pts = []
+    ax, ay = anchor if anchor else CENTER
+    for dx, dy in ((0, 45), (0, 75), (-30, 60), (30, 60), (-60, 85), (60, 85)):
+        pts.append((ax + dx, ay + dy))
+    for dx, dy in ((0, 20), (0, 50), (-35, 35), (35, 35), (-60, 60), (60, 60)):
+        pts.append((CENTER[0] + dx, CENTER[1] + dy))
+    out = []
+    for x, y in pts:
+        x = int(x)
+        y = int(y)
+        if VW > 80 and VH > 120:
+            x = max(40, min(VW - 40, x))
+            y = max(60, min(VH - 60, y))
+        if (x, y) not in out:
+            out.append((x, y))
+    return out
+
+
+def chat_loot_confirm(im, lp):
+    """用本地小模型看左下角聊天框，判断最近是否出现“你获得了/拾取”提示"""
+    prompt = "这是魔兽世界左下角聊天框截图。最近几行里是否出现“你获得了”或“拾取”相关字样？只输出 是 或 否。"
+    try:
+        c = im.convert("RGB").crop((0, 840, 560, 1015))
+        c = c.resize((c.width * 2, c.height * 2), Image.LANCZOS)
+        buf = io.BytesIO()
+        c.save(buf, "PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = {"model": MODEL,
+                   "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+                   "stream": False, "options": {"temperature": 0, "num_ctx": 1024, "num_predict": 6}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
+        log("  聊天框 OCR: %r" % (txt[:20],), lp)
+        return txt[:1] == "是"
+    except Exception as e:
+        log("  聊天框 OCR 失败: %s" % str(e)[:80], lp)
+        return False
+
+
+def loot_corpse(ch, lp, anchor, tag="loot"):
+    """在尸体附近右键拾取：多点位右键（若开了自动拾取，点中尸体即拾取全部）。
+    右键后截图存 shots/farm_<tag>_last.png，并用本地模型读聊天框确认是否出现拾取提示。"""
+    pts = loot_points(anchor)
+    log("  右键拾取：锚点 %s，尝试 %d 个点位" % (str(anchor), len(pts)), lp)
+    for x, y in pts:
+        if not ensure_fg(30, lp):
+            log("    游戏窗口长时间不在前台 → 中止本次拾取", lp)
+            break
+        dx, dy = desk(x, y)
+        r = right_click(ch, dx, dy)
+        if not r.get("ok"):
+            log("    右键(%d,%d) 失败: %s" % (x, y, str(r)[:80]), lp)
+            ch.state = None
+            ch.refresh()
+            continue
+        time.sleep(0.55)
+    im = mn.grab()
+    im.save(os.path.join(HERE, "shots", "farm_%s_last.png" % tag))
+    if chat_loot_confirm(im, lp):
+        log("  聊天框确认：拾取成功", lp)
+        return True
+    log("  聊天框未读到拾取提示（可能没开自动拾取 / 尸体不在此处）", lp)
+    return False
+
+
+# ---------------- 战斗 ----------------
+
+ATTACK_BATCH = 5          # 每次调用连按 5 次 1
+ATTACK_INTERVAL = 1000    # 连按间隔 1000ms（实测 NOCA 单次调用开销 ~1.9s，批量按才能做到约 1 次/秒）
+
+
+def press_one(ch, lp, presses=1, interval_ms=0):
+    """按 1（攻击）：一次调用里每 interval_ms 按一下，连按 presses 次。失败时刷新状态。"""
+    r = ch.key("1", presses=presses, interval_ms=interval_ms)
+    if not r.get("ok"):
+        log("  按 1 失败: %s" % str(r)[:80], lp)
+        ch.state = None
+        ch.refresh()
+        time.sleep(0.3)
+        return False
+    return True
+
+
+def _norm_name(s):
+    return re.sub(r"[\s\W_]+", "", s or "")
+
+
+def name_matches(name, targets):
+    """OCR 出来的目标名是否匹配某个任务怪名（容忍 OCR 多字/少字，防“毒性/巨型”混淆）"""
+    a = _norm_name(name)
+    if not a:
+        return False
+    for t in targets:
+        b = _norm_name(t)
+        if not b:
+            continue
+        if a == b or b in a:
+            return True
+        if len(a) >= 0.75 * len(b) and difflib.SequenceMatcher(None, a, b).ratio() >= 0.7:
+            return True
+    return False
+
+
+def ocr_target_name(im, lp):
+    """OCR 目标框顶部的怪物名（黄色文字，掩码成白底黑字再放大识别）。
+    名字行里几乎没有黄色文字时直接返回 ""（不调用模型，避免瞎编）；
+    识别结果含数字也判为无效（怪物名里不会有数字，如“2025年4月10日”）。失败返回 "" """
+    try:
+        c = im.convert("RGB").crop(TNAME_CROP)
+        px = c.load()
+        m = Image.new("L", c.size, 255)
+        mp = m.load()
+        yellow = 0
+        for y in range(c.height):
+            for x in range(c.width):
+                r, g, b = px[x, y]
+                if r > 150 and g > 100 and b < 110 and (r - b) > 90:
+                    mp[x, y] = 0
+                    yellow += 1
+        if yellow < 25:
+            log("  目标框名字行黄色文字像素只有 %d 个 → 不做 OCR（多半没选中目标/没有名字）" % yellow, lp)
+            return ""
+        big = m.resize((m.width * 4, m.height * 4), Image.LANCZOS)
+        big.save(os.path.join(HERE, "shots", "target_name_mask.png"))
+        buf = io.BytesIO()
+        big.save(buf, "PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = {"model": MODEL,
+                   "messages": [{"role": "user", "content": NAME_PROMPT, "images": [b64]}],
+                   "stream": False, "options": {"temperature": 0, "num_ctx": 512, "num_predict": 16}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
+    except Exception as e:
+        log("  名字 OCR 失败: %s" % str(e)[:80], lp)
+        return ""
+    txt = re.sub(r"[\s\"'“”‘’「」《》()（）\[\]{}，。,.!！?？:：]+", "", txt)
+    txt = txt[:12]
+    if re.search(r"\d", txt):
+        log("  名字 OCR 结果 %r 含数字 → 判为无效（不是怪物名）" % txt, lp)
+        return ""
+    return txt
+
+
+def nameplate_elite(im, bar, lp=None):
+    """看姓名板血条左侧的等级文字判断是否精英。ShaguPlates 会在等级后加后缀：
+    精英="55+"、稀有精英="R+"、稀有="R"。返回 True/False/None(OCR 失败)"""
+    cx, cy, w = bar
+    sx = int(round(cx - w / 2.0))
+    box = (sx - 48, int(round(cy)) - 9, sx - 1, int(round(cy)) + 8)
+    try:
+        c = im.convert("RGB").crop(box)
+        px = c.load()
+        m = Image.new("L", c.size, 255)
+        mp = m.load()
+        for y in range(c.height):
+            for x in range(c.width):
+                r, g, b = px[x, y]
+                mx = max(r, g, b)
+                mn = min(r, g, b)
+                if mx >= 120 and mx - mn >= 50:
+                    mp[x, y] = 0
+        big = m.resize((m.width * 6, m.height * 6), Image.LANCZOS)
+        big.save(os.path.join(HERE, "shots", "plate_level_mask.png"))
+        buf = io.BytesIO()
+        big.save(buf, "PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = {"model": MODEL,
+                   "messages": [{"role": "user", "content": LEVEL_PROMPT, "images": [b64]}],
+                   "stream": False, "options": {"temperature": 0, "num_ctx": 512, "num_predict": 8}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
+    except Exception as e:
+        log("  等级 OCR 失败: %s" % str(e)[:80], lp)
+        return None
+    elite = ("+" in txt) or ("＋" in txt)
+    if lp:
+        log("  姓名板等级 OCR %r → %s" % (txt[:10], "精英！" if elite else "普通"), lp)
+    return elite
+
+
+def check_adds(im, bars, target_bar, seen, lp):
+    """战斗中检查画面里新出现的姓名板有没有精英。bars: 全部血条；target_bar: 当前目标的血条；
+    seen: 已检查过的 [(cx, cy, t, elite)]（同一只怪移动后不重复 OCR）。返回 True=发现精英"""
+    now = time.time()
+    seen[:] = [s for s in seen if now - s[2] < 20.0]
+    for b in bars:
+        if target_bar is not None and math.hypot(b[0] - target_bar[0], b[1] - target_bar[1]) <= 70:
+            continue
+        hit = None
+        for s in seen:
+            if math.hypot(b[0] - s[0], b[1] - s[1]) <= 130:
+                hit = s
+                break
+        if hit is not None:
+            hit[0], hit[1], hit[2] = b[0], b[1], now
+            if hit[3]:
+                return True
+            continue
+        el = nameplate_elite(im, b, lp)
+        seen.append([b[0], b[1], now, bool(el)])
+        if el:
+            return True
+    return False
+
+
+def nearest_bar(bars, anchor, maxd=170):
+    """离 anchor 最近的血条（找不到足够近的返回 None）"""
+    if not bars:
+        return None
+    if anchor is None:
+        return bars[0]
+    b = min(bars, key=lambda q: math.hypot(q[0] - anchor[0], q[1] - anchor[1]))
+    return b if math.hypot(b[0] - anchor[0], b[1] - anchor[1]) <= maxd else None
+
+
+# ---------------- 姿态：转身正对目标 / 后退 ----------------
+# 转向一律用 A/D 转向键（纯水平转动），不要用鼠标右键拖拽：
+# 实测右键拖拽灵敏度极高（几像素就把镜头甩出几十度、还会带俯仰），16px 拖拽名字板直接飞出画面。
+
+def _turn_hold(ch, lp, key, ms, why="转向"):
+    r = ch.hold(key, ms)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, why + "按 %s " % key.upper())
+        return False
+    # 屏幕刷新有滞后：动作返回后立刻截图可能还是旧画面/名字板尚未画出来（实测 +0.4s 才出现、+0.8s 稳定）
+    time.sleep(0.75)
+    return True
+
+
+def _grab_bars(retry=2):
+    """截图找名字板；屏幕刷新有延迟时重试几次（间隔 0.5s）"""
+    for i in range(retry + 1):
+        bars = nv.find_enemy_bars(mn.grab())
+        if bars or i == retry:
+            return bars
+        time.sleep(0.5)
+    return []
+
+
+def rotate_cam(ch, lp, px, why="转向"):
+    """按 A/D 键水平转向：px>0 目标在右侧→按 D 右转；px<0 → 按 A 左转。ms = |px|*MS_PER_PX_TURN"""
+    ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(px) * MS_PER_PX_TURN)))
+    return _turn_hold(ch, lp, "d" if px > 0 else "a", ms, why)
+
+
+def face_bar(ch, lp, bar, rounds=4, deadzone=DEADZONE_X):
+    """按 A/D 把目标名字板转到屏幕中间 = 角色转身正对目标。
+    每轮转完重新测量名字板位置（闭环收敛，不依赖精确标定）。返回对正后的 bar；跟丢返回 None"""
+    cur = bar
+    for _ in range(rounds):
+        dx = cur[0] - CENTER[0]
+        if abs(dx) <= deadzone:
+            return cur
+        if not rotate_cam(ch, lp, dx, "转身正对"):
+            return None
+        bars = _grab_bars()
+        # 一次转向可能移动很多像素（甚至 >maxd），优先匹配原名字板，找不到就退回画面里最明显的名字板
+        nb = nearest_bar(bars, cur, maxd=520) or (bars[0] if bars else None)
+        if nb is None:
+            return None
+        cur = nb
+    return cur if abs(cur[0] - CENTER[0]) <= deadzone + 60 else None
+
+
+def find_bar_by_turning(ch, lp, steps=10, step_ms=400):
+    """原地按 D 小步右转找敌人名字板（每步约 34°，10 步约一整圈）。找到返回 bar，否则 None"""
+    for _ in range(steps):
+        if not _turn_hold(ch, lp, "d", step_ms, "转身找目标"):
+            return None
+        bars = _grab_bars()
+        if bars:
+            return bars[0]
+    return None
+
+
+def reengage(ch, lp, last_bar_xy):
+    """按 1 没伤害时修正姿态/位置：
+      - 名字板在视野里但偏离中心 → 转身正对（怪在角色侧面/身后）
+      - 名字板已在屏幕中间（已正对）→ 够不到 → 按住 W 靠近
+      - 视野里看不到名字板 → 原地小步转圈找；找到就正对；
+        整圈都没有 → 先按 S 后退一点再找，最后按 W 前进找
+    返回 (new_bar_xy, what)，what ∈ face/walk/turn/back/none"""
+    bars = nv.find_enemy_bars(mn.grab())
+    # 注意：last_bar 可能是上一只怪的旧位置（离当前名字板 >maxd），找不到时要退回“画面里最近的任意名字板”，
+    # 否则明明有名字板却当成“视野里没有”去原地转圈
+    tb = (nearest_bar(bars, last_bar_xy, maxd=260) if last_bar_xy else None) or (bars[0] if bars else None)
+    if tb is not None:
+        if abs(tb[0] - CENTER[0]) > DEADZONE_X:
+            nb = face_bar(ch, lp, tb)
+            return ((nb[0], nb[1]) if nb else None), "face"
+        # 已经正对但够不到（怪太远）→ 向前走靠近；名字板越靠上（纵向离中心越远）通常越远 → 走久一点
+        dy = max(0, CENTER[1] - tb[1])
+        ms = int(min(2400, max(1000, 900 + (dy - 100) * 4)))
+        r = ch.hold("w", ms)
+        if not r.get("ok"):
+            fail_note(ch, r, lp, "靠近目标：按 W ")
+            time.sleep(0.3)
+        time.sleep(0.2)
+        nb = nearest_bar(nv.find_enemy_bars(mn.grab()), tb, maxd=320)
+        if nb is None:
+            nb = tb
+        return (nb[0], nb[1]), "walk"
+    nb = find_bar_by_turning(ch, lp)
+    if nb is not None:
+        if abs(nb[0] - CENTER[0]) > DEADZONE_X:
+            nb = face_bar(ch, lp, nb) or nb
+        return (nb[0], nb[1]), "turn"
+    # 整圈都没看到 → 退后一点再找（怪可能贴脸/卡在背后视角盲区）
+    r = ch.hold("s", 450)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "后退：按 S ")
+    time.sleep(0.25)
+    nb = find_bar_by_turning(ch, lp, steps=4, step_ms=400)
+    if nb is not None:
+        if abs(nb[0] - CENTER[0]) > DEADZONE_X:
+            nb = face_bar(ch, lp, nb) or nb
+        return (nb[0], nb[1]), "back"
+    r = ch.hold("w", 800)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "前进找目标：按 W ")
+    time.sleep(0.25)
+    nb = nearest_bar(nv.find_enemy_bars(mn.grab()), None)
+    return ((nb[0], nb[1]) if nb else None), "none"
+
+
+# ---------------- 脱战回血（变人形 → F1 选自己 → 2 → 3） ----------------
+
+def form_of(im):
+    """看玩家头像框资源条颜色判断形态：蓝=人形(法力)，黄=猎豹(能量)，红=熊(怒气)，unknown=看不清/空条"""
+    reg = im.convert("RGB").crop(RES_CROP)
+    px = reg.load()
+    blue = yellow = red = 0
+    for y in range(reg.height):
+        for x in range(reg.width):
+            r, g, b = px[x, y]
+            if b >= 100 and b - r >= 60:
+                blue += 1
+            elif r >= 120 and g >= 110 and b <= 70 and abs(r - g) <= 45:
+                yellow += 1
+            elif r >= 110 and g <= 75 and b <= 75 and r - g >= 45:
+                red += 1
+    if yellow >= 8 and yellow >= blue and yellow >= red:
+        return "cat"
+    if blue >= 8 and blue >= red:
+        return "humanoid"
+    if red >= 8:
+        return "bear"
+    return "unknown"
+
+
+def ensure_form(ch, lp, want, tries=6):
+    """确保处于 want 形态（humanoid / cat）。按对应形态键：猫/熊再按一次 = 取消形态变人形。
+    按键后分两次确认（1.3s / 2.2s），避免变身动画慢时误判而多按一次把形态又切回去。
+    返回最终 form_of 结果"""
+    f = form_of(mn.grab())
+    for _ in range(tries):
+        if f == want:
+            return f
+        if want == "humanoid":
+            if f == "cat":
+                key, label = FORM_KEYS["cat"], "取消猎豹形态 → 人形"
+            elif f == "bear":
+                key, label = FORM_KEYS["bear"], "取消熊形态 → 人形"
+            else:
+                time.sleep(0.6)
+                f = form_of(mn.grab())
+                continue
+        else:  # want == "cat"
+            if f == "humanoid":
+                key, label = FORM_KEYS["cat"], "变猎豹形态"
+            else:
+                time.sleep(0.6)
+                f = form_of(mn.grab())
+                continue
+        # 形态键之前先确保游戏窗口在前台（被别的窗口抢焦点时按键会发不出去）
+        ensure_fg(15, lp)
+        r = ch.hotkey(key)
+        if not r.get("ok"):
+            if r.get("error") == "not_foreground":
+                ensure_fg(10, lp)
+                continue
+            log("  %s（%s）失败: %s" % (label, "+".join(key), str(r)[:60]), lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.5)
+            continue
+        log("  %s（%s）成功" % (label, "+".join(key)), lp)
+        for delay in (1.3, 0.9):
+            time.sleep(delay)
+            f = form_of(mn.grab())
+            if want == "cat" and f == "unknown":
+                # 刚变猎豹时能量可能是 0（资源条是空的）→ 看不出黄色；之前是人形，蓝条消失即变身成功
+                return "cat"
+            if f == want:
+                return f
+    return f
+
+
+def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
+    """脱战回血：变人形 → F1 选自己 → 按 2（等施法/GCD 结束）→ 按 3（等生效）→ 看血量；
+    直到 HP≥target、或没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量"""
+    im = mn.grab()
+    hp0 = hp_fraction(im)
+    log("  脱战血量 %.0f%%（当前形态=%s）→ 变身人形，选自己，先后按 2、3 回血" % (hp0 * 100, form_of(im)), lp)
+    if ensure_form(ch, lp, "humanoid") != "humanoid":
+        log("  ! 变人形失败 → 本次不回血", lp)
+        return False
+    ensure_fg(15, lp)
+    r = ch.key("f1")                      # 选自己
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "选自己（F1）")
+    time.sleep(0.3)
+    last = hp0
+    for i in range(max_rounds):
+        ensure_fg(10, lp)
+        r2 = ch.key("2")
+        if not r2.get("ok"):
+            fail_note(ch, r2, lp, "按 2 ")
+        # 2 可能是瞬发 HoT 也可能是读条（最长 3.5s 治疗之触），等它结束再按 3，避免打断施法
+        time.sleep(3.7)
+        hp_a = hp_fraction(mn.grab())
+        if hp_a > 0.02 and hp_a >= target:
+            break
+        ensure_fg(10, lp)
+        r3 = ch.key("3")
+        if not r3.get("ok"):
+            fail_note(ch, r3, lp, "按 3 ")
+        time.sleep(3.4)                   # 等 3 生效
+        hp = hp_fraction(mn.grab())
+        if hp <= 0.02:                    # 偶发读不到血条 → 再截一次
+            time.sleep(0.35)
+            hp = hp_fraction(mn.grab())
+        log("  回血第 %d 轮：按 2 → 按 3 后 HP %.0f%%" % (i + 1, hp * 100), lp)
+        if hp > 0.02 and hp >= target:
+            break
+        if hp > 0.02 and hp < last - 0.05:
+            log("  ! 回血期间血量反而下降（遭到攻击）→ 停止回血", lp)
+            break
+        if hp > 0.02:
+            last = hp
+    im = mn.grab()
+    hp = hp_fraction(im)
+    log("  回血结束：HP %.0f%%%s" % (
+        hp * 100, ("（已回到 %d%% 以上）" % int(target * 100)) if hp >= target else ("（未到 %d%%）" % int(target * 100))), lp)
+    ch.key("escape")                      # 清掉“自己”这个目标，避免目标框误判
+    time.sleep(0.25)
+    f = ensure_form(ch, lp, "cat")
+    if f != "cat":
+        log("  ! 变回猎豹失败（当前形态=%s，可能法力不足）；下轮战斗前会再试" % f, lp)
+    return hp >= target - 0.03
+
+
+def flee(ch, lp, seconds=7.0, why="发现精英怪"):
+    """逃跑：Esc 清目标 → 转身约 180° → 按住 W 连续跑，最多 seconds 秒"""
+    log("  !! %s → 清目标、转身逃跑" % why, lp)
+    ch.key("escape")
+    time.sleep(0.2)
+    ch.drag(164, 0, "right", CENTER_DESK[0], CENTER_DESK[1], 320)   # 约 180°
+    time.sleep(0.25)
+    # 注意：每次按 W 的 NOCA 调用自身有 ~2s 开销，所以按“实际跑动毫秒数”累计，而不是按墙上时间
+    # （否则 7s 里只能按 2 次 W、实际只跑了 2.4s，根本逃不出攻击范围）
+    ran = 0
+    want = int(seconds * 1000)
+    while ran < want:
+        seg = min(1500, want - ran)
+        r = ch.hold("w", seg)
+        if not r.get("ok"):
+            log("  逃跑时按 W 失败: %s" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.3)
+            break
+        ran += seg
+        time.sleep(0.05)
+    log("  逃跑结束（实际跑了 %.1fs）" % (ran / 1000.0), lp)
+
+
+def leave_area(ch, lp, turn_ms=350, walk_ms=2000):
+    """右转一点并往前走一段，离开当前这片怪（用于没选到任务怪 / 放弃够不到的目标）"""
+    r = ch.hold("d", turn_ms)
+    if not r.get("ok"):
+        log("  走开按 D 失败: %s" % str(r)[:80], lp)
+        ch.state = None
+        ch.refresh()
+        time.sleep(0.3)
+    time.sleep(0.2)
+    r = ch.hold("w", walk_ms)
+    if not r.get("ok"):
+        log("  走开按 W 失败: %s" % str(r)[:80], lp)
+        ch.state = None
+        ch.refresh()
+    time.sleep(0.2)
+
+
+def acquire_target(ch, lp, target_names=None, max_tabs=6):
+    """Tab 依次选怪；配置了目标怪时 OCR 目标框名字，不是任务怪就继续 Tab。
+    返回 (是否找到, 选中的怪名)。找不到时 Esc 清目标。不按 C（由主循环统一拉怪）"""
+    for i in range(max_tabs):
+        r = ch.key("tab")
+        if not r.get("ok"):
+            log("  按 Tab 失败: %s" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.3)
+            continue
+        time.sleep(0.45)
+        im = mn.grab()
+        if not target_alive(im):
+            continue
+        nm = ""
+        if target_names:
+            nm = ocr_target_name(im, lp)
+            if not nm:
+                time.sleep(0.25)
+                nm = ocr_target_name(mn.grab(), lp)
+            if not nm:
+                log("  目标 #%d 名字 OCR 失败 → 先不校验名字" % (i + 1), lp)
+                return True, ""
+            if not name_matches(nm, target_names):
+                log("  目标 #%d 是 %r，不是任务怪 → 继续 Tab" % (i + 1, nm), lp)
+                continue
+            log("  Tab 选到任务怪 #%d：%s" % (i + 1, nm), lp)
+        return True, nm
+    if target_names:
+        log("  Tab %d 次都没选到任务怪 → Esc 清目标，换个方向找" % max_tabs, lp)
+    else:
+        log("  Tab %d 次都没选中活着的怪 → 换个方向找" % max_tabs, lp)
+    ch.key("escape")
+    time.sleep(0.3)
+    return False, ""
+
+
+def scan_rotate(ch, lp, steps=10, hold_ms=420):
+    """原地按 D（TURNRIGHT）分步旋转视角，约覆盖一整圈；任一步看到红血条就返回 True"""
+    for i in range(steps):
+        r = ch.hold("d", hold_ms)
+        if not r.get("ok"):
+            log("  按 D 转向失败: %s" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.4)
+            return False
+        time.sleep(0.75)               # 屏幕刷新滞后，等名字板画出来再截图
+        if nv.find_enemy_bars(mn.grab()):
+            return True
+    return False
+
+
+# ---------------- 前往刷新点 ----------------
+
+def cluster_points(points, radius=4.5):
+    """把大量刷新坐标按距离聚成若干区域。返回 [(cx, cy, 点数), ...]（点数多的在前）"""
+    groups = []
+    for (x, y) in points:
+        for g in groups:
+            if math.hypot(g[0] - x, g[1] - y) <= radius:
+                g[2].append((x, y))
+                break
+        else:
+            groups.append([x, y, [(x, y)]])
+    out = []
+    for g in groups:
+        pts = g[2]
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+        out.append((round(cx, 1), round(cy, 1), len(pts)))
+    out.sort(key=lambda t: -t[2])
+    return out
+
+
+def pick_cluster(clusters, cur_pos, visited, cooldown=180.0):
+    """选离当前位置最近、且最近没去过的刷新区域。返回 (idx, cx, cy, 点数)"""
+    now = time.time()
+    fresh = [i for i in range(len(clusters)) if now - visited.get(i, -1e9) > cooldown]
+    if not fresh:
+        visited.clear()
+        fresh = list(range(len(clusters)))
+    if cur_pos is not None:
+        fresh.sort(key=lambda i: math.hypot(clusters[i][0] - cur_pos[0], clusters[i][1] - cur_pos[1]))
+    i = fresh[0]
+    cx, cy, cnt = clusters[i]
+    return i, cx, cy, cnt
+
+
+def travel_to(ch, tx, ty, lp, max_iters=10, walk_ms=8000, stop=2.5):
+    """用“按 W 前进一段 + 开图 OCR 玩家坐标 + 位移测向 + 拖拽转向”走到目标附近。
+    返回 "arrived" / "combat"（路上看到怪）/ "stuck" / "timeout" """
+    prev = None
+    stuck = 0
+    if not close_map(ch, lp):
+        log("  地图关不掉，本次不前往", lp)
+        return "stuck"
+    for it in range(max_iters):
+        im = mn.grab()
+        if nv.has_enemy_bar(im):
+            return "combat"
+        r = ch.hold("w", walk_ms)
+        if not r.get("ok"):
+            log("  按住 W 失败: %s → 刷新状态" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.5)
+            continue
+        time.sleep(0.3)
+        if nv.has_enemy_bar(mn.grab()):
+            return "combat"
+        im_map = open_map(ch, lp)
+        if im_map is None:
+            log("  地图没打开，稍后重试", lp)
+            continue
+        pos = ocr_player_coords(im_map, lp)
+        if pos is None:
+            close_map(ch, lp)
+            continue
+        x, y = pos
+        moved = None
+        heading = None
+        if prev is not None:
+            dx, dy = x - prev[0], y - prev[1]
+            moved = math.hypot(dx, dy)
+            if moved >= 1.0:
+                heading = math.degrees(math.atan2(dx, -dy)) % 360.0
+                stuck = 0
+            else:
+                stuck += 1
+                if stuck >= 4:
+                    log("  连续 %d 次走不动（可能被地形卡住）→ 结束本次前往" % stuck, lp)
+                    close_map(ch, lp)
+                    return "stuck"
+        dist = math.hypot(tx - x, ty - y)
+        log("  前往(%.1f,%.1f) 第%d轮: 坐标(%d,%d) 朝向=%s 位移=%s 距离%.1f" % (
+            tx, ty, it + 1, x, y, ("%.0f°" % heading) if heading is not None else "-",
+            ("%.1f" % moved) if moved is not None else "-", dist), lp)
+        if dist <= stop:
+            close_map(ch, lp)
+            return "arrived"
+        wanted = math.degrees(math.atan2(tx - x, -(ty - y))) % 360.0
+        if not close_map(ch, lp):
+            log("  地图关不掉，重试", lp)
+            continue
+        if heading is not None:
+            err = (wanted - heading + 180.0) % 360.0 - 180.0
+            conf = min(1.0, (moved or 0.0) / 2.2)       # 位移越小朝向越不准（整数坐标量化）
+            thresh = 18.0 / max(0.45, conf)
+            cap = max(45.0, 140.0 * conf)
+            if abs(err) > thresh:
+                px = max(-cap, min(cap, err / PX_PER_DEG))
+                ch.drag(px, 0, "right", CENTER_DESK[0], CENTER_DESK[1], 280)
+                time.sleep(0.3)
+        elif prev is not None:
+            # 位移为 0（被挡/滑步）：右转换个方向再试
+            ch.drag(60, 0, "right", CENTER_DESK[0], CENTER_DESK[1], 280)
+            time.sleep(0.3)
+        prev = (x, y)
+    return "timeout"
+
+
+# ---------------- 配置 ----------------
+
+def resolve_targets(quest_id, mob_specs, lp):
+    """解析任务/目标怪 → (target_mobs, spawn_points)"""
+    target_mobs = []
+    if quest_id:
+        try:
+            info = pfdb.quest_info(quest_id)
+        except Exception as e:
+            log("读取任务 #%s 数据失败: %s" % (quest_id, str(e)[:100]), lp)
+            info = {"id": quest_id, "name": "", "mobs": []}
+        mobs_txt = ", ".join("%s(%d)" % (m["name"] or "?", m["id"]) for m in info["mobs"]) or "无"
+        log("任务 #%s %s：目标怪 %s" % (quest_id, info["name"] or "?", mobs_txt), lp)
+        target_mobs += info["mobs"]
+    if mob_specs:
+        found = pfdb.find_mobs(mob_specs)
+        for m in found:
+            if m["id"] not in [x["id"] for x in target_mobs]:
+                target_mobs.append(m)
+        log("目标怪: %s" % (", ".join("%s(%d, %d 个刷新点)" % (m["name"], m["id"], len(m["coords"])) for m in found) or "未找到"), lp)
+    # 只取数量最多的地图（通常是当前所在大陆/副本），避免跨地图刷点
+    from collections import Counter
+    cnt = Counter(mp for m in target_mobs for (_x, _y, mp) in m["coords"])
+    main_map = cnt.most_common(1)[0][0] if cnt else None
+    spawn_points = []
+    for m in target_mobs:
+        spawn_points += [(x, y) for (x, y, mp) in m["coords"] if mp == main_map]
+    if main_map is not None and cnt:
+        log("刷新点所在地图 id=%s（%d 个坐标）" % (main_map, len(spawn_points)), lp)
+    return target_mobs, spawn_points
+
+
+def main():
+    global GW, PID, HWND, RECT, VIS, VX, VY, VW, VH, CENTER, CENTER_DESK
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quest-id", type=int, default=None, help="任务 id（从 pfQuest 数据库查目标怪与刷新点），如 6042")
+    ap.add_argument("--mob", action="append", default=[], help="目标怪名字或 id，可重复或用逗号分隔，如 --mob 毒性瘟疫蝙蝠")
+    ap.add_argument("--config", default=None, help="JSON 配置文件（quest_id / mobs / max_seconds / walk_ms / travel_walk_ms）")
+    ap.add_argument("--max-seconds", type=int, default=None, help="最多跑多久（秒），默认 1200")
+    ap.add_argument("--walk-ms", type=int, default=None, help="没怪时往前跑一小段的毫秒数，默认 3500")
+    ap.add_argument("--travel-walk-ms", type=int, default=None, help="前往刷新点时每轮按住 W 的毫秒数，默认 8000")
+    ap.add_argument("--travel-iters", type=int, default=10, help="前往一个刷新点最多走几轮")
+    ap.add_argument("--stop-ms", type=int, default=0, help="调试：最多跑多少毫秒后退出（0=不限）")
+    ap.add_argument("--no-verify", action="store_true", help="不做聊天框 OCR 拾取确认")
+    ap.add_argument("--no-name-check", action="store_true", help="不做目标名 OCR 校验（默认配置了任务/目标怪就会校验，只打任务怪）")
+    ap.add_argument("--no-heal", action="store_true", help="脱战后不回血（默认 HP<90%% 会变人形选自己按 2、3 回血）")
+    ap.add_argument("--heal-hp", type=float, default=None, help="脱战后回血目标血量比例，默认 0.90")
+    args = ap.parse_args()
+
+    cfg = {}
+    if args.config:
+        try:
+            with open(args.config, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            sys.exit("读取配置 %s 失败: %s" % (args.config, e))
+    max_seconds = args.max_seconds if args.max_seconds is not None else int(cfg.get("max_seconds", 1200))
+    walk_ms = args.walk_ms if args.walk_ms is not None else int(cfg.get("walk_ms", 3500))
+    travel_walk_ms = args.travel_walk_ms if args.travel_walk_ms is not None else int(cfg.get("travel_walk_ms", 8000))
+    quest_id = args.quest_id if args.quest_id is not None else cfg.get("quest_id")
+    mob_specs = []
+    for v in (cfg.get("mobs") or []):
+        mob_specs.append(v)
+    for v in args.mob:
+        mob_specs += [t.strip() for t in str(v).replace("，", ",").split(",") if t.strip()]
+    no_verify = args.no_verify or bool(cfg.get("no_verify", False))
+    heal_hp = args.heal_hp if args.heal_hp is not None else float(cfg.get("heal_hp", HEAL_HP))
+    if args.no_heal or bool(cfg.get("no_heal", False)):
+        heal_hp = 0.0
+
+    lp = os.path.join(HERE, "logs", "farm-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+    GW = noca.game_window("Wow.exe")
+    if not GW:
+        sys.exit("找不到 Wow.exe")
+    PID, HWND, RECT, VIS = GW
+    VX, VY, VW, VH = VIS
+    # 屏幕中心按当前客户区尺寸重算（判断“是否正对目标”以屏幕中心为准）
+    CENTER = (VW // 2, VH // 2)
+    CENTER_DESK = (VX + VW // 2, VY + VH // 2)
+    mn.VIS = VIS
+    mn.FOREGROUND_HWND = HWND
+    if noca.foreground()[0] != HWND:
+        noca.focus_window(HWND)
+        time.sleep(1.0)
+    ch = mn.Chain()
+    ch.refresh()
+
+    target_mobs, spawn_points = resolve_targets(quest_id, mob_specs, lp)
+    clusters = cluster_points(spawn_points, 9.0) if spawn_points else []
+    clusters = [c for c in clusters if c[2] >= 5] or clusters[:12]
+    if clusters:
+        log("刷新坐标 %d 个 → 聚成 %d 个区域: %s" % (
+            len(spawn_points), len(clusters),
+            ", ".join("(%.1f,%.1f)x%d" % c for c in clusters[:8]) + (" ..." if len(clusters) > 8 else "")), lp)
+    if not target_mobs:
+        log("未配置任务/目标怪 → 周围随机找敌对目标", lp)
+
+    log("自动打怪+拾取开始：模型=%s 窗口=%s 最多 %ds" % (MODEL, VIS, max_seconds), lp)
+    t0 = time.time()
+    last_bar = None
+    presses = 0
+    was_fighting = False
+    need_loot = False
+    loot_anchor = None
+    kills = 0
+    empty_scans = 0
+    cur_pos = None
+    visited = {}
+    target_names = [m.get("name") for m in target_mobs if m.get("name")]
+    no_name_check = args.no_name_check or bool(cfg.get("no_name_check", False))
+    if no_name_check:
+        target_names = []
+    if target_names:
+        log("名字校验开启：只打 %s（Tab 到别的怪会继续换，不会乱打）" % " / ".join(target_names), lp)
+    verified = None        # 当前目标是否已确认：None=未确认，True=已确认（或无需校验）
+    verified_name = ""
+    engaged = False        # 是否已进入战斗（打中过目标 / 自身掉过血）
+    hit_presses = 0        # 连续按 1 没打出伤害的次数
+    t_hp_min = 1.0
+    p_hp_min = 1.0
+    approach_n = 0
+    add_seen = []
+    fix_n = 0              # 当前目标“按 1 没伤害”后做姿态/位置修正的次数
+    face_streak = 0        # 连续主动转身正对的次数（防止来回转圈不打怪）
+    next_heal = 0.0        # 下次允许脱战回血的时间（失败后冷却 30s）
+    last_form_try = 0.0    # 上次尝试变猎豹形态的时间
+    prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
+    last_hurt_ts = 0.0     # 最近一次自身掉血时间
+    last_hurt_log = 0.0
+    fight_t0 = 0.0         # 本轮战斗开始时间（用于判断“打不过”）
+    fight_hp0 = None       # 本轮战斗开始时自身血量
+    fight_thp0 = None      # 本轮战斗开始时目标血量
+    if heal_hp > 0:
+        log("脱战回血开启：HP < %d%% 且脱战 → 变人形、F1 选自己、先后按 2、3 回血，回完变回猎豹" % int(heal_hp * 100), lp)
+
+    while time.time() - t0 < max_seconds:
+        if args.stop_ms and (time.time() - t0) * 1000 > args.stop_ms:
+            log("调试时长到，退出", lp)
+            break
+        if not ensure_fg(180, lp):
+            log("游戏窗口长时间不在前台且切不回来，停止", lp)
+            break
+        if not ch.state:
+            if ch.refresh() is None:
+                log("  NOCA 暂时连不上（截图/状态接口失败），3s 后重试", lp)
+                time.sleep(3.0)
+                continue
+
+        im = mn.grab()
+        if map_open(im):
+            log("地图开着 → 按 M 关闭", lp)
+            if not close_map(ch, lp):
+                log("  地图还没关掉，稍后重试", lp)
+                time.sleep(0.6)
+            continue
+
+        hp = hp_fraction(im)
+        # 自身掉血 = 正在被攻击（战斗状态）。即使没选中目标 / 看不到敌人名字板，也能知道在挨打，
+        # 用来：① 战斗中不回血（否则变人形读条被打断还白挨打）② 被非任务怪打 → 反击或逃跑
+        now = time.time()
+        if hp > 0.02:
+            if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.012:
+                last_hurt_ts = now
+                if now - last_hurt_log > 4.0:
+                    log("  ! 自身掉血 %.0f%% → %.0f%%（正在被攻击）" % (prev_hp * 100, hp * 100), lp)
+                    last_hurt_log = now
+            prev_hp = hp
+        in_combat = (now - last_hurt_ts) < 5.0
+        alive = target_alive(im)
+        bars = nv.find_enemy_bars(im)
+        bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
+
+        # 血量过低且在战斗中 → 先逃跑保命（跑完脱战了下面的回血会接手）
+        if hp > 0.02 and hp < 0.30 and (alive or was_fighting or in_combat):
+            log("血量过低 %.0f%% → 先逃跑（保命）" % (hp * 100), lp)
+            im.save(os.path.join(HERE, "shots", "farm_lowhp.png"))
+            flee(ch, lp, 8.0, "血量过低")
+            verified = None
+            was_fighting = False
+            need_loot = False
+            presses = 0
+            hit_presses = 0
+            engaged = False
+            fix_n = 0
+            face_streak = 0
+            approach_n = 0
+            last_bar = None
+            cur_pos = None
+            empty_scans = 0
+            if heal_hp > 0:
+                continue
+            log("血量过低且未开启回血 → 停止（保命）", lp)
+            break
+
+        # 脱战回血：没有活目标、不在战斗（最近 5s 没掉血）、不欠拾取，HP < 90% → 变人形，F1 选自己，先后按 2、3
+        # （开局前 5s 不掉血机制还没采样完，先不回血，免得刚启动就被打时还站着变人形读条）
+        if heal_hp > 0 and (not alive) and (not was_fighting) and (not need_loot) and (not in_combat) \
+                and (now - t0) > 5.0 and hp > 0.02 and hp < heal_hp and time.time() >= next_heal:
+            ok = heal_self(ch, lp, heal_hp)
+            if ok:
+                next_heal = 0.0
+            else:
+                next_heal = time.time() + 30.0
+                if hp < 0.30:
+                    log("回血失败且血量 %.0f%% 过低 → 停止（保命）" % (hp * 100), lp)
+                    break
+            continue
+
+        # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；正在被攻击时不校验名字、直接反击
+        if alive and verified is None:
+            nm = ""
+            forced = bool(in_combat)
+            if in_combat:
+                log("  ! 正在被攻击（目标框血条已确认）→ 不校验名字，先反击（不站着挨打）", lp)
+            elif target_names:
+                ypx = target_name_pixels(im)
+                if ypx < 25:
+                    # 目标框血条有红但名字行没有黄色文字：多半没真正选中目标（或目标框没画完）→ 清掉重来
+                    log("  ! 目标框名字行没有黄色文字（黄字像素=%d）→ 可能并未选中目标，Esc 清掉后重新找" % ypx, lp)
+                    ch.key("escape")
+                    time.sleep(0.4)
+                    presses = 0
+                    hit_presses = 0
+                    engaged = False
+                    fix_n = 0
+                    face_streak = 0
+                    continue
+                nm = ocr_target_name(im, lp)
+                if not nm:
+                    time.sleep(0.25)
+                    nm = ocr_target_name(mn.grab(), lp)
+                if nm and not name_matches(nm, target_names):
+                    log("  ✗ 当前选中目标 %r 不是任务怪（要 %s）→ Esc 清掉，继续找" % (nm, " / ".join(target_names)), lp)
+                    r = ch.key("escape")
+                    if not r.get("ok"):
+                        ch.state = None
+                        ch.refresh()
+                    time.sleep(0.35)
+                    presses = 0
+                    hit_presses = 0
+                    engaged = False
+                    fix_n = 0
+                    face_streak = 0
+                    continue
+                if not nm:
+                    log("  ! 目标名 OCR 两次失败（黄字像素=%d）→ 目标框确认有名字，先不校验直接打" % ypx, lp)
+            verified = True
+            verified_name = nm
+            presses = 0
+            hit_presses = 0
+            approach_n = 0
+            fix_n = 0
+            face_streak = 0
+            engaged = False
+            add_seen = []
+            t_hp_min = target_hp_frac(im)
+            p_hp_min = hp if hp > 0.02 else 1.0
+            fight_t0 = now
+            fight_hp0 = hp if hp > 0.02 else 1.0
+            fight_thp0 = t_hp_min
+            if bar:
+                last_bar = (bar[0], bar[1])
+            # 目标偏向屏幕一侧（在角色侧面/身后）→ 先转身正对再拉怪，否则打不出伤害
+            bars0 = nv.find_enemy_bars(mn.grab())
+            nb = (nearest_bar(bars0, last_bar, maxd=300) if last_bar else None) or (bars0[0] if bars0 else None)
+            if nb is not None and abs(nb[0] - CENTER[0]) > DEADZONE_X:
+                nb2 = face_bar(ch, lp, nb)
+                if nb2 is not None:
+                    last_bar = (nb2[0], nb2[1])
+                    log("  ✓ 已转身正对目标（名字板 x %d → %d，屏幕中间）" % (nb[0], nb2[0]), lp)
+            log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%%s）→ 按 C 拉怪" % (
+                (" " + nm) if nm else "（未校验名字）", t_hp_min * 100,
+                "，非任务怪但被攻击先反击" if forced else ""), lp)
+            r = ch.key("c")
+            if not r.get("ok"):
+                log("  按 C 失败: %s" % str(r)[:80], lp)
+                ch.state = None
+                ch.refresh()
+            time.sleep(0.5)
+            continue
+
+        # 1) 已确认且活着的目标 → 正对目标后按 1 攻击；
+        #    怪在侧面/身后 → 转身正对；够不到 → 靠近；整圈看不到 → 转圈找 / 后退 / 前进；
+        #    进战斗后原地打不动；发现精英 add 直接跑
+        if alive:
+            was_fighting = True
+            # 脱战回血/被怪打断后可能还是人形或熊：先变回猎豹再打
+            f = form_of(im)
+            if f in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
+                last_form_try = time.time()
+                f2 = ensure_form(ch, lp, "cat")
+                if f2 == "cat":
+                    continue
+                log("  ! 变回猎豹失败（形态=%s，可能没法力）→ 先用当前形态打" % f2, lp)
+            tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
+            if tbar is not None:
+                last_bar = (tbar[0], tbar[1])
+                if abs(tbar[0] - CENTER[0]) > DEADZONE_X and face_streak < 2:
+                    # 怪在角色侧面/身后：名字板偏离屏幕中心 → 转身正对（否则没有伤害输出）
+                    face_streak += 1
+                    nb = face_bar(ch, lp, tbar)
+                    if nb is not None:
+                        last_bar = (nb[0], nb[1])
+                        log("  ↻ 目标不在正前方（名字板 x=%d，偏离中心 %dpx）→ 转身正对（x→%d）" % (
+                            tbar[0], tbar[0] - CENTER[0], nb[0]), lp)
+                    else:
+                        log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
+                    continue
+            presses += ATTACK_BATCH
+            if not press_one(ch, lp, ATTACK_BATCH, ATTACK_INTERVAL):
+                continue
+            time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
+            im2 = mn.grab()
+            if not target_alive(im2):
+                continue                    # 目标没了 → 下一轮走死亡/拾取
+            hp2 = hp_fraction(im2)
+            t_hp2 = target_hp_frac(im2)
+            bars2 = nv.find_enemy_bars(im2)
+            b2 = nearest_bar(bars2, last_bar)
+            if b2:
+                last_bar = (b2[0], b2[1])
+
+            dropped = (t_hp_min - t_hp2) >= 0.008        # 打中了（目标掉血，约 1 像素血条）
+            hurt = 0.02 < hp2 < p_hp_min - 0.012         # 自己掉血 = 已在战斗中
+            if dropped:
+                t_hp_min = t_hp2
+            if hurt:
+                p_hp_min = hp2
+            if dropped or hurt:
+                if not engaged:
+                    log("  ✓ 已进入战斗（目标HP %d%%%s）→ 原地打，不再走动" % (
+                        t_hp2 * 100, ("，自身HP %d%%" % (hp2 * 100)) if hurt else ""), lp)
+                engaged = True
+                hit_presses = 0
+                fix_n = 0
+                face_streak = 0
+                approach_n = 0
+            else:
+                hit_presses += 1
+
+            # 打不过就跑：开打 ≥8s 后比较“自己掉血速度”和“目标掉血速度”，
+            # 自己掉血比例速度 ≥ 目标掉血比例速度的 2/3（目标还 >35% 血）→ 先倒下的会是我们（精英/等级压制）→ 逃
+            elapsed = time.time() - fight_t0 if fight_t0 else 0.0
+            if engaged and elapsed >= 8.0 and fight_hp0 and fight_thp0 and t_hp2 > 0.35:
+                dh = (fight_hp0 - hp2) / elapsed        # 自己每秒掉血比例
+                dt = (fight_thp0 - t_hp2) / elapsed     # 目标每秒掉血比例
+                if dh >= 0.005 and dh * 1.5 >= max(dt, 0.0):
+                    log("  !! 打了 %.0fs：自己掉血 %.1f%%/s（%d%%→%d%%），目标只掉 %.1f%%/s（%d%%→%d%%）"
+                        " → 打不过（精英？）→ 逃跑" % (
+                            elapsed, dh * 100, fight_hp0 * 100, hp2 * 100, dt * 100,
+                            fight_thp0 * 100, t_hp2 * 100), lp)
+                    flee(ch, lp, 7.0, "打不过")
+                    verified = None
+                    was_fighting = False
+                    presses = 0
+                    hit_presses = 0
+                    engaged = False
+                    fix_n = 0
+                    face_streak = 0
+                    approach_n = 0
+                    last_bar = None
+                    cur_pos = None
+                    fight_t0 = 0.0
+                    fight_hp0 = None
+                    fight_thp0 = None
+                    continue
+
+            # 精英 add 检查：名字板等级带“+”= 精英（ShaguPlates），发现就直接跑
+            adds = [b for b in bars2 if last_bar is None or math.hypot(b[0] - last_bar[0], b[1] - last_bar[1]) > 70]
+            if adds and check_adds(im2, adds, last_bar, add_seen, lp):
+                log("  !! 有精英怪 add → 立刻逃跑（放弃当前目标）", lp)
+                flee(ch, lp, 7.0, "精英 add")
+                verified = None
+                was_fighting = False
+                presses = 0
+                hit_presses = 0
+                engaged = False
+                fix_n = 0
+                face_streak = 0
+                approach_n = 0
+                last_bar = None
+                cur_pos = None
+                fight_t0 = 0.0
+                fight_hp0 = None
+                continue
+
+            # 一整批按 1 都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
+            if hit_presses >= 1:
+                if fix_n >= 14 or presses >= 150:
+                    log("  连续调整 %d 次仍打不到（目标可能不可达）→ Esc 放弃并走开" % fix_n, lp)
+                    ch.key("escape")
+                    time.sleep(0.3)
+                    leave_area(ch, lp)
+                    verified = None
+                    was_fighting = False
+                    presses = 0
+                    hit_presses = 0
+                    engaged = False
+                    fix_n = 0
+                    face_streak = 0
+                    approach_n = 0
+                    last_bar = None
+                    continue
+                fix_n += 1
+                nb, what = reengage(ch, lp, last_bar)
+                if nb:
+                    last_bar = nb
+                label = {"face": "目标在侧面/身后 → 转身正对",
+                         "walk": "已正对但够不到 → 向前靠近",
+                         "turn": "视野里没目标名字板 → 转身转圈找到并正对",
+                         "back": "跟丢目标 → 后退一点再找",
+                         "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
+                log("  按 1 没伤害（太远/没正对，目标HP %d%%）→ %s（第 %d 次）" % (t_hp2 * 100, label, fix_n), lp)
+                hit_presses = 0
+            continue
+
+        # 2) 刚打死（上一轮还在打，现在目标框空了）→ 右键拾取
+        if was_fighting:
+            time.sleep(0.18)
+            if target_alive(mn.grab()):     # 战斗数字/动画偶尔挡住目标框，再确认一次
+                continue
+            kills += 1
+            log("  目标死亡（本轮共按 1 x%d，累计击杀 %d）" % (presses, kills), lp)
+            was_fighting = False
+            need_loot = True
+            loot_anchor = last_bar or CENTER
+            presses = 0
+            hit_presses = 0
+            engaged = False
+            fix_n = 0
+            face_streak = 0
+            verified = None
+            empty_scans = 0
+            cur_pos = None
+
+        if need_loot:
+            if no_verify:
+                pts = loot_points(loot_anchor)
+                for x, y in pts:
+                    if not ensure_fg(30, lp):
+                        log("    游戏窗口长时间不在前台 → 中止本次拾取", lp)
+                        break
+                    dx, dy = desk(x, y)
+                    right_click(ch, dx, dy)
+                    time.sleep(0.55)
+                mn.grab().save(os.path.join(HERE, "shots", "farm_loot_last.png"))
+            else:
+                loot_corpse(ch, lp, loot_anchor)
+            need_loot = False
+            presses = 0
+            last_bar = None
+            continue
+
+        # 3) 画面有怪（或正在挨打，即使看不到名字板）但没选中目标 → Tab 选怪；
+        #    平时只选任务怪，正在被攻击时先选最近的敌对目标反击 → 下一轮走 0/1 流程
+        if (bars or in_combat) and not alive:
+            if bars:
+                last_bar = (bars[0][0], bars[0][1])
+            if in_combat and target_names:
+                log("  正在被攻击 → Tab 选最近的怪先反击（不挑任务怪）", lp)
+            ok, nm = acquire_target(ch, lp, None if in_combat else target_names)
+            if ok:
+                verified = True
+                verified_name = nm
+                presses = 0
+                hit_presses = 0
+                engaged = False
+                fix_n = 0
+                face_streak = 0
+                approach_n = 0
+                add_seen = []
+                empty_scans = 0
+                fight_t0 = now
+                fight_hp0 = hp if hp > 0.02 else 1.0
+                fight_thp0 = target_hp_frac(im)
+            else:
+                log("  没选到任务怪 → 右转走开一段再找", lp)
+                leave_area(ch, lp)
+            continue
+
+        # 4) 视野里没怪：按 D 分步旋转视角找怪（约一整圈）
+        if scan_rotate(ch, lp, 10, 420):
+            log("旋转扫描发现红血条", lp)
+            empty_scans = 0
+            continue
+
+        # 5) 整圈没怪 → 去别处找
+        if clusters:
+            if cur_pos is None:
+                pos = read_position(ch, lp)
+                if pos:
+                    cur_pos = pos
+                    log("当前地图坐标 ≈ (%d, %d)" % pos, lp)
+            idx, cx, cy, cnt = pick_cluster(clusters, cur_pos, visited)
+            log("整圈没怪 → 前往刷新区域 #%d (%.1f, %.1f)（附近 %d 个刷新点）" % (idx + 1, cx, cy, cnt), lp)
+            res = travel_to(ch, cx, cy, lp, max_iters=args.travel_iters, walk_ms=travel_walk_ms)
+            visited[idx] = time.time()
+            if res == "arrived":
+                log("  已到达刷新区域 (%.1f, %.1f)，开始找怪" % (cx, cy), lp)
+                cur_pos = (cx, cy)
+            elif res == "combat":
+                log("  路上遇到怪 → 先打", lp)
+                cur_pos = None
+            else:
+                log("  本次前往结束（%s）" % res, lp)
+                cur_pos = None
+            continue
+
+        # 无目标配置：随机方向往前跑一段再找
+        empty_scans += 1
+        log("周围没看到怪（连续第 %d 次）→ 往前跑 %dms 再找" % (empty_scans, walk_ms), lp)
+        r = ch.hold("w", walk_ms)
+        if not r.get("ok"):
+            log("  按住 W 失败: %s" % str(r)[:80], lp)
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.5)
+            continue
+        time.sleep(0.3)
+        if empty_scans % 2 == 0:
+            ch.hold("d", 500)      # 换个方向跑
+            time.sleep(0.3)
+
+    log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
+    print("LOG:", lp)
+
+
+if __name__ == "__main__":
+    main()

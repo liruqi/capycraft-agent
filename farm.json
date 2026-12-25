@@ -1,0 +1,8 @@
+{
+  "quest_id": 6042,
+  "mobs": ["毒性瘟疫蝙蝠", "巨型瘟疫蝙蝠"],
+  "max_seconds": 1800,
+  "walk_ms": 3500,
+  "travel_walk_ms": 8000,
+  "no_verify": false
+}

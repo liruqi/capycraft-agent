@@ -1,0 +1,9 @@
+# 运行时产物 / 调试数据
+__pycache__/
+*.pyc
+*.log
+shots/
+logs/
+audio_clips/
+.tmp-noca/
+.env
