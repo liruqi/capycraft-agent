@@ -18,7 +18,7 @@
   - 常驻 buff：脱战无目标时按 `config.json` 的 `buffs.list` 到期自动补（德鲁伊：野性印记 `6`、荆棘术 `g`；预留法师/术士等其他职业）
 - **寻路交任务（`questrun.py`）**：查 pfQuest 数据库得到交任务 NPC 坐标 → 开世界地图找黄色 `?` 标记 → 底栏悬停 OCR 读玩家坐标 → **NumLock 自动奔跑 + A/D 纠偏**逐轮修正航向
 - **语音 / 自然语言控制**
-  - 全局热键 **Alt+C** → 弹出原生输入框，同时监听麦克风做中/英文 STT，识别文字实时填入编辑框，可手动修改，`Enter` 执行
+  - 全局热键 **Alt+C** → 弹出原生输入框，同时监听麦克风做中/英文 STT，识别文字实时填入编辑框，可手动修改，`Enter` 执行；**输入框打开期间自动暂停游戏角色控制**，并把游戏抢走的焦点拉回输入框
   - 全局热键 **Alt+Z** → 暂停 / 恢复任何正在运行的自动任务（暂停时不消耗 `max_seconds`）
 - **指令解析（`nlcmd.py`）**：`找npc交任务：[杀戮的理由]`、`找npc：名字`、`打怪：A, B`、`去 77,58`、`回血`、`停`…… 任务名支持同音字、错别字、繁体容错
 - **纯像素的视觉规则**：红/蓝/黄资源条、目标框纯红血条、ShaguPlates 粉红姓名板、羊皮纸地图判定…… 模型只用来做 OCR，识别结果还要过像素门槛与格式校验，避免小模型「瞎编」
@@ -341,6 +341,10 @@ python -W ignore voicecmd.py --listen
 
 :: 不弹窗，直接执行一条命令
 python -W ignore voicecmd.py "找npc交任务：[杀戮的理由]"
+python -W ignore voicecmd.py -c "找npc交任务 [讨厌的蝙蝠]"
+
+:: 先执行一条自然语言指令，再进入常驻监听（Alt+C 仍可用）
+python -W ignore voicecmd.py --listen -c "去 77,58"
 ```
 
 支持的指令（中文 / 英文均可，语音识别有错字也能容错）：
@@ -356,7 +360,9 @@ python -W ignore voicecmd.py "找npc交任务：[杀戮的理由]"
 
 - 语音模型自动判别中英文；中间结果实时覆盖显示，断句后定稿追加。
 - 一旦手动改过编辑框，后续语音不再覆盖输入内容（状态栏仍显示听到的文字）。
-- `python -W ignore nlcmd.py --dry "找npc交任务：[杀路的理由]"` 只解析、不操作游戏，适合调试。
+- **Alt+C 弹窗打开即暂停自动任务**（`logs/typing.flag`）：`farm.py` / `questrun.py` 在 `wait_if_paused()` 停住不再发按键，也不再把游戏窗口切回前台；按 `Enter` 执行 / `Esc` 取消后自动恢复。若此前已用 `Alt+Z` 手动暂停，关闭输入框后仍保持暂停。
+- 关闭输入框后回描焦点由弹窗自行保护：若残留的自动动作把 `Wow.exe` 切回前台，会立刻把输入框拉回前台并聚焦。
+- `python -W ignore nlcmd.py --dry "找npc交任务：[杀路的理由]"` 只解析、不操作游戏，适合调试；`nlcmd.py` 同样支持 `-c "..."`。
 
 ### 手动暂停 / 恢复
 
@@ -368,7 +374,7 @@ python -W ignore pausectl.py --toggle
 ```
 
 运行 `voicecmd.py --listen` 时 **Alt+Z** 已全局绑定，无需另起监听。
-状态保存在 `logs/paused.flag`，`farm.py` / `questrun.py` 每轮都会调用 `pausectl.wait_if_paused()`。
+手动暂停状态保存在 `logs/paused.flag`；Alt+C 输入框的临时暂停单独保存在 `logs/typing.flag`（输入框关闭自动清除，异常残留可用 `python pausectl.py --typing-resume` 清理）。`farm.py` / `questrun.py` 每轮都会调用 `pausectl.wait_if_paused()`。
 
 ### 单独寻路
 

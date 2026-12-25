@@ -215,10 +215,15 @@ def execute(plan, log_path=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("text", nargs="+", help="自然语言命令，如 “找npc交任务：[杀戮的理由]”")
+    ap.add_argument("text", nargs="*", help="自然语言命令，如 “找npc交任务：[杀戮的理由]”")
+    ap.add_argument("-c", "--cmd", "--command", dest="cmd", default=None,
+                    help="自然语言命令字符串（等价于直接写 text），如 -c \"找npc交任务 [讨厌的蝙蝠]\"")
     ap.add_argument("--dry", action="store_true", help="只解析并显示计划，不操作游戏")
     a = ap.parse_args()
-    raw = " ".join(a.text)
+    raw = (a.cmd if a.cmd is not None else " ".join(a.text)).strip()
+    if not raw:
+        ap.print_help()
+        return 2
     plan = resolve(parse(raw))
     print("命令:", raw)
     print(describe(plan))

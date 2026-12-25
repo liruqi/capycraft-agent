@@ -17,6 +17,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAUSE_FILE = os.path.join(HERE, "logs", "paused.flag")
+TYPING_FILE = os.path.join(HERE, "logs", "typing.flag")   # Alt+C 输入框打开期间的临时暂停（与手动暂停分开）
 
 MOD_ALT = 0x0001
 MOD_NOREPEAT = 0x4000
@@ -26,8 +27,34 @@ WM_QUIT = 0x0012
 HOTKEY_ID = 0xB0A1
 
 
-def is_paused():
+def is_manual_paused():
     return os.path.exists(PAUSE_FILE)
+
+
+def is_typing_paused():
+    return os.path.exists(TYPING_FILE)
+
+
+def is_paused():
+    return is_manual_paused() or is_typing_paused()
+
+
+def set_typing_paused(v):
+    """Alt+C 输入框打开/关闭时调用：只暂停自动任务，不覆盖 Alt+Z 的手动暂停状态。
+    返回当前是否处于输入暂停。"""
+    os.makedirs(os.path.dirname(TYPING_FILE), exist_ok=True)
+    if v:
+        try:
+            with open(TYPING_FILE, "w", encoding="utf-8") as f:
+                f.write("%s input-popup\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        except OSError:
+            pass
+    else:
+        try:
+            os.remove(TYPING_FILE)
+        except OSError:
+            pass
+    return bool(v)
 
 
 def set_paused(v, who=""):
@@ -57,7 +84,10 @@ def wait_if_paused(lp=None, log_fn=None, poll=0.25):
     if not is_paused():
         return 0.0
     t0 = time.time()
-    msg = "⏸ 自动任务已暂停（Alt+Z 继续）"
+    if is_manual_paused():
+        msg = "⏸ 自动任务已暂停（Alt+Z 继续）"
+    else:
+        msg = "⏸ 正在输入指令，游戏控制已暂停（关闭输入框后自动恢复）"
     if log_fn:
         log_fn(msg, lp)
     else:
@@ -179,7 +209,13 @@ def main():
     if a == "--toggle":
         toggle("cli")
         return 0
-    print("用法: pausectl.py [--listen|--status|--pause|--resume|--toggle]")
+    if a == "--typing-pause":
+        set_typing_paused(True)
+        return 0
+    if a == "--typing-resume":
+        set_typing_paused(False)
+        return 0
+    print("用法: pausectl.py [--listen|--status|--pause|--resume|--toggle|--typing-pause|--typing-resume]")
     return 2
 
 

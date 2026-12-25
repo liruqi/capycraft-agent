@@ -3,11 +3,14 @@
 用法:
   python -W ignore voicecmd.py --listen                 # 常驻：等 Alt+C 弹窗
   python -W ignore voicecmd.py "找npc交任务：[杀戮的理由]"   # 命令行直接执行
+  python -W ignore voicecmd.py -c "找npc交任务 [讨厌的蝙蝠]" # 同上（-c/--cmd 指定自然语言指令）
+  python -W ignore voicecmd.py --listen -c "去 77,58"     # 先执行一条指令，再进入常驻监听
   python -W ignore voicecmd.py --dry "去 77,58"          # 只解析
   python -W ignore voicecmd.py --listen --demo "找NPC交任务 杀戮的理由"   # 调试：弹窗并模拟语音听写
   python -W ignore voicecmd.py --listen --demo "帮助" --auto-enter        # 调试：自动按 Enter
 
 弹窗交互:
+  - 打开即暂停所有自动任务（farm/questrun 不再发送按键），避免游戏窗口抢焦点
   - 打开即开始监听麦克风；说话内容实时填进编辑框（中间结果会被下一句覆盖，断句后定稿追加）
   - 手动改过编辑框后不再自动覆盖（状态栏仍显示听到的内容）
   - Enter 执行；Esc 取消；再次按 Alt+C 只是重新聚焦
@@ -92,7 +95,14 @@ user32.SendMessageW.argtypes = [wt.HWND, ctypes.c_uint, WPARAM, LPARAM]
 user32.SendMessageW.restype = LRESULT
 user32.PostMessageW.argtypes = [wt.HWND, ctypes.c_uint, WPARAM, LPARAM]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetForegroundWindow.restype = wt.HWND
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+user32.AttachThreadInput.restype = wt.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+kernel32.GetCurrentThreadId.restype = wt.DWORD
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
 user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
 user32.LoadCursorW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
@@ -177,6 +187,10 @@ class Popup:
         self.demo_text = demo_text
         self.auto_enter = auto_enter
         self.lang = lang
+        self._typing_paused = False
+        self._game_hwnd = 0
+        self._guard_stop = threading.Event()
+        self._guard_thread = None
         self._create()
 
     # ---------- 窗口 ----------
@@ -294,20 +308,72 @@ class Popup:
                 self._set_status("已识别: %s（Enter 执行 / 继续说话可追加）" % (self._compose()[:46]))
 
     # ---------- 显示 / 隐藏 ----------
+    def _focus_self(self):
+        """把弹窗切到前台并让编辑框拿到输入焦点（AttachThreadInput 绕过前台锁，否则后台进程抢不过游戏）"""
+        try:
+            user32.ShowWindow(self.hwnd, SW_SHOW)
+            fg = user32.GetForegroundWindow()
+            pid = wt.DWORD()
+            fg_tid = user32.GetWindowThreadProcessId(fg, ctypes.byref(pid)) if fg else 0
+            cur_tid = kernel32.GetCurrentThreadId()
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            try:
+                user32.BringWindowToTop(self.hwnd)
+                user32.SetForegroundWindow(self.hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            pass
+        user32.SetFocus(self.edit)
+
+    def _start_focus_guard(self):
+        """弹窗打开期间：如果正在进行中的自动动作把游戏窗口抢回前台，立刻把焦点抢回输入框。"""
+        if self._guard_thread is not None and self._guard_thread.is_alive():
+            return
+        self._guard_stop.clear()
+
+        def loop():
+            # 先识别一次游戏窗口（即使当前弹窗在前台），这样游戏一抢焦点就能立刻认出来
+            if not self._game_hwnd:
+                try:
+                    import noca
+                    gw = noca.game_window()
+                    self._game_hwnd = gw[1] if gw else 0
+                except Exception:
+                    self._game_hwnd = 0
+            while not self._guard_stop.is_set():
+                if self.visible:
+                    try:
+                        fg = user32.GetForegroundWindow()
+                        if fg != self.hwnd and fg and fg == self._game_hwnd:
+                            self._focus_self()
+                    except Exception:
+                        pass
+                self._guard_stop.wait(0.1)
+
+        self._guard_thread = threading.Thread(target=loop, daemon=True)
+        self._guard_thread.start()
+
     def show(self):
+        # 输入期间暂停所有自动任务：farm/questrun 不再发送按键，也不会把游戏窗口切回前台
+        pausectl.set_typing_paused(True)
+        if not self._typing_paused:
+            log("⏸ 输入框打开：已暂停游戏控制（Enter 执行 / Esc 取消后恢复）")
+        self._typing_paused = True
+        self._start_focus_guard()
         if self.visible:
-            user32.SetForegroundWindow(self.hwnd)
-            user32.SetFocus(self.edit)
+            self._focus_self()
             return
         self.visible = True
         self.voice_final = ""
         self.partial = ""
         self.user_edited = False
         self._set_text("")
-        self._set_status("语音听写中…  Enter 执行 / Esc 取消 / 可直接键入")
-        user32.ShowWindow(self.hwnd, SW_SHOW)
-        user32.SetForegroundWindow(self.hwnd)
-        user32.SetFocus(self.edit)
+        self._set_status("语音听写中…（游戏控制已暂停）  Enter 执行 / Esc 取消 / 可直接键入")
+        self._focus_self()
         self._start_mic()
         if self.demo_text:
             threading.Thread(target=self._run_demo, daemon=True).start()
@@ -349,6 +415,12 @@ class Popup:
         self._stop_mic()
         self.visible = False
         user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
+        self._guard_stop.set()
+        if self._typing_paused:
+            # 只清输入期间的临时暂停；Alt+Z 的手动暂停（logs/paused.flag）保持不动
+            pausectl.set_typing_paused(False)
+            self._typing_paused = False
+            log("▶ 输入结束：已恢复游戏控制")
 
     def on_enter(self):
         text = self.get_text().strip()
@@ -364,6 +436,8 @@ class Popup:
 
 
 def listen(demo=None, auto_enter=False, lang=None):
+    # 清掉上次异常退出可能残留的“输入暂停”标记（手动暂停 paused.flag 不受影响）
+    pausectl.set_typing_paused(False)
     p = Popup(demo_text=demo, auto_enter=auto_enter, lang=lang)
     ok = user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_C)
     if not ok:
@@ -395,6 +469,8 @@ def main():
     global EXEC_LOG
     ap = argparse.ArgumentParser()
     ap.add_argument("text", nargs="*", help="直接执行的命令文字（不弹窗）")
+    ap.add_argument("-c", "--cmd", "--command", dest="cmd", default=None,
+                    help="自然语言指令，如 -c \"找npc交任务 [讨厌的蝙蝠]\"（与 --listen 同用则先执行再监听）")
     ap.add_argument("--listen", action="store_true", help="常驻监听 Alt+C（弹窗输入/语音）")
     ap.add_argument("--dry", action="store_true", help="只解析不执行")
     ap.add_argument("--demo", default=None, help="调试：弹窗并模拟语音听写这段文字")
@@ -403,9 +479,15 @@ def main():
     ap.add_argument("--log", default=None, help="把命令与执行日志同时写到文件")
     a = ap.parse_args()
     EXEC_LOG = a.log
+    raw = (a.cmd if a.cmd is not None else " ".join(a.text)).strip()
     if a.listen or a.demo is not None:
+        if raw:
+            if a.dry:
+                print(nlcmd.describe(nlcmd.resolve(nlcmd.parse(raw))), flush=True)
+            else:
+                # 后台执行这条指令，同时继续监听 Alt+C/Alt+Z（不阻塞输入）
+                threading.Thread(target=run_command, args=(raw,), daemon=True).start()
         return listen(demo=a.demo, auto_enter=a.auto_enter, lang=a.lang)
-    raw = " ".join(a.text).strip()
     if not raw:
         ap.print_help()
         return 2
