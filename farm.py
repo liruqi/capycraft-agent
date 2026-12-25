@@ -76,10 +76,10 @@ COORD_CROP = (600, 930, 780, 965)  # 客户区坐标：“玩家 x,y” 局部�
 OCR_PROMPT = "只输出图中“玩家”后面的两个数字，用英文逗号分隔，如 81,59。不要输出其他内容。"
 PX_PER_DEG = 1.1               # 右键拖拽转向：~1.1° 每像素
 # 目标框（客户区坐标，实测自 1234x1023 客户区）：
-#   框体 x 258~373，y 83~109 是血条；顶部 y 79~92 是黄色怪物名
+#   框体 x 258~373，y 83~109 是血条；顶部 y 79~92 是金色怪物名（叠在黄色血条上沿）
 TBAR = (260, 84, 372, 108)         # 目标框血条内部
 TBAR_FULL_W = 112                  # 血条满宽（像素）
-TNAME_CROP = (263, 77, 372, 95)    # 目标框顶部名字行
+TNAME_CROP = (260, 74, 375, 95)    # 目标框顶部名字行（金色文字叠在黄色血条上沿，按“金色”提取，不能按“黄色”）
 NAME_PROMPT = "只输出图中的中文文字（一行），不要解释，不要输出其他内容。"
 LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
 PX_PER_DEG_VIEW = 0.068            # （旧）右键拖拽转向系数：已废弃，改用 A/D 按键转向
@@ -183,8 +183,14 @@ def target_alive(im):
     return target_hp_frac(im) >= 0.03
 
 
+def _name_gold(r, g, b):
+    """目标名是金色字（r≈255,g≈209），血条底色是黄绿色（r≈g≈185）。
+    必须用 r-g 区分，否则血条也会被抠成黑块，OCR 会把“巨型瘟疫蝙蝠”误读成“巨型温控蝙蝠”。"""
+    return r > 170 and g > 95 and b < 90 and (r - g) > 25
+
+
 def target_name_pixels(im, box=TNAME_CROP):
-    """目标框名字行里的黄色文字像素数：选中目标时约 250~600（黄色怪物名），
+    """目标框名字行里的金色文字像素数：选中目标时约 300~500（金色怪物名），
     没选中目标/名字行被地形占据时 ≈ 0（此时 OCR 会瞎编，如“2025年4月10日”）"""
     px = im.convert("RGB").load()
     W, H = im.size
@@ -192,7 +198,7 @@ def target_name_pixels(im, box=TNAME_CROP):
     for y in range(box[1], min(box[3], H)):
         for x in range(box[0], min(box[2], W)):
             r, g, b = px[x, y]
-            if r > 150 and g > 100 and b < 110 and (r - b) > 90:
+            if _name_gold(r, g, b):
                 n += 1
     return n
 
@@ -418,12 +424,42 @@ def press_one(ch, lp, presses=1, interval_ms=0):
     return True
 
 
+try:
+    from pypinyin import lazy_pinyin as _pinyin
+except Exception:
+    _pinyin = None
+
+
 def _norm_name(s):
     return re.sub(r"[\s\W_]+", "", s or "")
 
 
+def _same_syllable(x, y):
+    """同一字，或同音字（OCR 把“瘟”读成“温”）。"""
+    if x == y:
+        return True
+    if _pinyin is None:
+        return False
+    try:
+        return _pinyin(x)[0] == _pinyin(y)[0]
+    except Exception:
+        return False
+
+
+def _anchored_pinyin_sim(a, b):
+    """等长怪物名的容错相似度（同音字也算对）。
+    只在首 2 字和尾 2 字都对得上、且长度 ≥5 时启用，这样“巨型温控蝙蝠”能认成“巨型瘟疫蝙蝠”，
+    而“毒性瘟疫蝙蝠”不会混成“巨型瘟疫蝙蝠”。"""
+    if len(a) != len(b) or len(a) < 5:
+        return 0.0
+    if not (a[:2] == b[:2] and a[-2:] == b[-2:]):
+        return 0.0
+    same = sum(1 for x, y in zip(a, b) if _same_syllable(x, y))
+    return same / float(len(a))
+
+
 def name_matches(name, targets):
-    """OCR 出来的目标名是否匹配某个任务怪名（容忍 OCR 多字/少字，防“毒性/巨型”混淆）"""
+    """OCR 出来的目标名是否匹配某个任务怪名（容忍 OCR 多字/少字/同音错字，防“毒性/巨型”混淆）"""
     a = _norm_name(name)
     if not a:
         return False
@@ -434,6 +470,8 @@ def name_matches(name, targets):
         if a == b or b in a:
             return True
         if len(a) >= 0.75 * len(b) and difflib.SequenceMatcher(None, a, b).ratio() >= 0.7:
+            return True
+        if _anchored_pinyin_sim(a, b) >= 0.8:
             return True
     return False
 
@@ -451,7 +489,7 @@ def ocr_target_name(im, lp):
         for y in range(c.height):
             for x in range(c.width):
                 r, g, b = px[x, y]
-                if r > 150 and g > 100 and b < 110 and (r - b) > 90:
+                if _name_gold(r, g, b):
                     mp[x, y] = 0
                     yellow += 1
         if yellow < 25:
