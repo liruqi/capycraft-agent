@@ -14,6 +14,7 @@
   - 精英识别：经 ShaguPlates 姓名板的 `+ / R+ / R` 识别精英，add 到精英直接跑
   - 智能撤退：血量过低或「打不过」（自身掉血速率 ≥ 目标掉血速率）自动逃跑
   - 脱战回血：HP < 90% 时变人形 → 选自己 → 按 `2`、`3` 回血 → 变回猎豹
+  - 常驻 buff：脱战无目标时按 `config.json` 的 `buffs.list` 到期自动补（德鲁伊：野性印记 `6`、荆棘术 `g`；预留法师/术士等其他职业）
 - **寻路交任务（`questrun.py`）**：查 pfQuest 数据库得到交任务 NPC 坐标 → 开世界地图找黄色 `?` 标记 → 底栏悬停 OCR 读玩家坐标 → **NumLock 自动奔跑 + A/D 纠偏**逐轮修正航向
 - **语音 / 自然语言控制**
   - 全局热键 **Alt+C** → 弹出原生输入框，同时监听麦克风做中/英文 STT，识别文字实时填入编辑框，可手动修改，`Enter` 执行
@@ -54,6 +55,7 @@ flowchart LR
 3. 没伤害 → `reengage`（转身 / 靠近 / 转圈找怪）
 4. 目标死亡 → 多点位右键拾取 → 查任务是否还差 → 继续找 / 换刷新点 / 逃跑
 5. 脱战且 HP < 90% → 人形 + `2`、`3` 回血 → 变回猎豹
+6. 脱战且到期（野性印记每 28 分钟 / 荆棘术每 9 分钟）→ 变人形 → 选自己 → 按 `6`、`g` 补 buff → 变回猎豹
 
 ---
 
@@ -149,7 +151,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Sys
    - 开启**名称板/敌对姓名板**（默认 `V` 循环切换，保证打怪时能看到怪头上的名字和血条）。
    - 推荐开启**自动拾取**，并在 `farm.py` 加 `--no-verify`（否则每次拾取要等聊天框 OCR 确认）；不开自动拾取则保持默认，靠右键逐个点位拾取。
    - 游戏窗口保持在前台（被别的窗口抢焦点时程序会尝试切回，切不回去则返回 `not_foreground` 停手）。
-4. **按键**：程序默认按**游戏默认键位**操作——`W/S` 前进/后退、`A/D` 左右转向、`NumLock` 自动奔跑、`M` 世界地图、`Tab` 选最近敌人、`1` 攻击、`2`/`3` 回血、`C` 拉怪（`ACTIONBUTTON8`）、`F1` 选自己、`Ctrl+F1`/`Ctrl+F3` 形态切换。
+4. **按键**：程序默认按**游戏默认键位**操作——`W/S` 前进/后退、`A/D` 左右转向、`NumLock` 自动奔跑、`M` 世界地图、`Tab` 选最近敌人、`1` 攻击、`2`/`3` 回血、`C` 拉怪（`ACTIONBUTTON8`）、`F1` 选自己、`Ctrl+F1`/`Ctrl+F3` 形态切换、`6` 野性印记、`g` 荆棘术。
    - 启动时会**自动读取 `WTF\Account\<账号>\bindings-cache.wtf`**（`config.json` 里 `bindings.account` 留空 = 自动取最近修改的账号文件），把每个绑定动作映射成 NOCA 键名，所以你在游戏里改键位，脚本会跟着变。
    - 同一个动作绑了多个键（如 `W` 和 `↑` 都是 `MOVEFORWARD`）时，优先用与内置默认相同的那个，其次单字母/数字键。
    - 想强制指定某个键，就在 `config.json` 的 `keys` 里填（如 `"forward": "w"`）；`bindings.enabled` 设为 `false` 可完全忽略游戏绑定。
@@ -253,9 +255,32 @@ python -W ignore cfg.py
 | `form_bear` | `SHAPESHIFTBUTTON1` | `ctrl+f1` | 熊形态（与 `form_bear` 再按一次取消 → 人形） |
 | `form_cat` | `SHAPESHIFTBUTTON3` | `ctrl+f3` | 猎豹形态（再按一次取消 → 人形） |
 | `form_travel` | `SHAPESHIFTBUTTON4` | `ctrl+f4` | 旅行形态（保留） |
+| `buff_motw` | `ACTIONBUTTON6` | `6` | 德鲁伊：野性印记（常驻 buff） |
+| `buff_thorns` | —（不查游戏绑定） | `g` | 德鲁伊：荆棘术（常驻 buff） |
+| `buff_mage_intellect` | — | `""`（空=停用） | 预留：法师常驻 buff |
+| `buff_warlock_1` | — | `""`（空=停用） | 预留：术士常驻 buff |
+
+`buff_thorns` 不读取游戏绑定：缓存里 `G` 可能绑着 `TARGETLASTHOSTILE` 之类动作，所以直接按角色名取内置默认 `g`（要改就在 `keys.buff_thorns` 里填）。
 
 > 说明：`Esc`（清目标 / 关菜单）与全局热键 `Alt+C`（语音弹窗）、`Alt+Z`（暂停）不参与这套映射。
 > 注意游戏默认 `Alt+Z` 是「隐藏界面」，而 `Alt+Z` 被我们的全局暂停热键拦截，按下只切换暂停、不会隐藏界面。
+
+### 常驻 buff（`buffs`）
+
+`config.json` 的 `buffs.enabled` 总开关，`buffs.list` 是调度列表。`farm.py` 在**没有活目标、不在战斗、不欠拾取**的脱战空档检查：距上次补超过 `interval_sec` 就补；补的时候若 `requires_humanoid` 为真会先变人形 → `F1` 选自己 → 按顺序按键（中间等 1.5s GCD）→ `Esc` 清目标 → 变回猎豹。
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 显示名（同时作为调度记录键） |
+| `cls` | 职业标记（`druid` / `mage` / `warlock` …，仅供识别） |
+| `role` | 对应 `cfg.py` 的按键角色；`keys` 里填键可覆盖 |
+| `key` | 直接写键（`role` 为空或取不到键时生效） |
+| `interval_sec` | 多久补一次（秒）；野性印记 30 分钟 → 1680，荆棘术 10 分钟 → 540 |
+| `requires_humanoid` | 是否需要先变人形再施放（德鲁伊在猫/熊形态不能施放） |
+| `enabled` | 是否启用该条 |
+
+**默认已启用**：野性印记（`6`）、荆棘术（`g`）。**预留位**：法师 / 术士条目默认 `enabled: false` 且未配键——后面定了是什么 buff、在哪个键上，只要把 `keys` 和对应条目的 `key`/`role` 填好、`enabled` 改 `true` 即可，不用改代码。
+> 说明：目前是**按时间补**（在 buff 到期前提前刷新）。若被驱散/死亡复活导致提前消失，最迟会等到下一次 `interval_sec` 到期才补上。
 
 `farm.json` 示例（`farm.py --config farm.json`）：
 
@@ -301,6 +326,7 @@ python -W ignore farm.py --max-seconds 1200
 | `--no-name-check` | 关闭目标名 OCR 校验（默认只打配置的任务怪） |
 | `--no-verify` | 拾取不做聊天框 OCR 确认（已开自动拾取时更快） |
 | `--no-heal` / `--heal-hp 0.90` | 关闭脱战回血 / 修改回血阈值 |
+| `--no-buff` | 关闭脱战自动补常驻 buff（默认按 `config.json` 的 `buffs.list` 补） |
 | `--walk-ms` / `--travel-walk-ms` / `--travel-iters` | 找怪、转场步长 |
 | `--stop-ms N` | 调试：只跑 N 毫秒就退出 |
 

@@ -61,6 +61,29 @@ DEFAULTS = {
         "form_bear": "",
         "form_cat": "",
         "form_travel": "",
+        # ---- 常驻 buff（farm.py 脱战自动补；其他职业 buff 为预留位，填好键后把 buffs.list 对应项 enabled 改 true）----
+        "buff_motw": "",            # 德鲁伊：野性印记
+        "buff_thorns": "",          # 德鲁伊：荆棘术
+        "buff_mage_intellect": "",  # 预留：法师常驻 buff（待定）
+        "buff_warlock_1": "",       # 预留：术士常驻 buff（待定）
+    },
+    # 常驻 buff 调度列表：脱战且没有活目标时，距上次补 buff ≥ interval_sec 就补一次
+    # 字段：name 显示名；cls 职业；role 对应 cfg.py 按键角色（从 keys/游戏绑定取键）；
+    #       key 直接写键（role 为空或取不到时用）；interval_sec 多久补一次（秒）；
+    #       requires_humanoid 是否需要先变人形再施放（德鲁伊在猎豹/熊形态不能施放）；
+    #       enabled 是否启用
+    "buffs": {
+        "enabled": True,
+        "list": [
+            {"name": "野性印记", "cls": "druid", "role": "buff_motw", "key": "", "interval_sec": 1680,
+             "requires_humanoid": True, "enabled": True},
+            {"name": "荆棘术", "cls": "druid", "role": "buff_thorns", "key": "", "interval_sec": 540,
+             "requires_humanoid": True, "enabled": True},
+            {"name": "法师常驻buff", "cls": "mage", "role": "buff_mage_intellect", "key": "", "interval_sec": 1680,
+             "requires_humanoid": False, "enabled": False},
+            {"name": "术士常驻buff", "cls": "warlock", "role": "buff_warlock_1", "key": "", "interval_sec": 1680,
+             "requires_humanoid": False, "enabled": False},
+        ],
     },
 }
 
@@ -82,6 +105,12 @@ ROLE_ACTIONS = {
     "form_bear": ("SHAPESHIFTBUTTON1", "ctrl+f1"),
     "form_cat": ("SHAPESHIFTBUTTON3", "ctrl+f3"),
     "form_travel": ("SHAPESHIFTBUTTON4", "ctrl+f4"),
+    # 常驻 buff：6 = 动作条 6；g 是用户自己绑的技能键（不查游戏绑定，避免与 TARGETLASTHOSTILE 等冲突）
+    "buff_motw": ("ACTIONBUTTON6", "6"),
+    "buff_thorns": (None, "g"),
+    # 预留：法师 / 术士 等其他职业的常驻 buff（默认无键 → 不生效；后面在 config.json keys 里填键并在 buffs.list 启用）
+    "buff_mage_intellect": (None, ""),
+    "buff_warlock_1": (None, ""),
 }
 
 # 环境变量 → config.json 里的路径（兼容旧用法）
@@ -328,6 +357,25 @@ def describe():
     for role in ROLE_ACTIONS:
         val, src = key(role, with_source=True)
         lines.append("  %-15s %-14s %s" % (role, val, _SRC_LABEL.get(src, src)))
+    lines.append("")
+    lines.append("[buffs]  常驻 buff（farm.py 脱战自动补；interval_sec 秒补一次）")
+    bl = c.get("buffs") or {}
+    if not bl.get("enabled", True):
+        lines.append("  （buffs.enabled=false，已整体禁用）")
+    for b in (bl.get("list") or []):
+        if not isinstance(b, dict):
+            continue
+        role = (b.get("role") or "").strip()
+        if role in ROLE_ACTIONS:
+            val, src = key(role, with_source=True)
+        else:
+            val, src = _norm_key(b.get("key") or ""), "config"
+        if not val:
+            val = (b.get("key") or "").strip() or "（未配置按键）"
+        state = "启用" if b.get("enabled", True) else "停用"
+        lines.append("  %-14s [%s] %-15s 键=%-8s 间隔=%ss 需人形=%s（%s）" % (
+            b.get("name") or "", state, b.get("cls") or "-", val,
+            b.get("interval_sec", "?"), "是" if b.get("requires_humanoid") else "否", _SRC_LABEL.get(src, src)))
     return "\n".join(lines)
 
 

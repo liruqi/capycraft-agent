@@ -1,5 +1,5 @@
 {
-  "_comment": "noca-agent 环境配置。路径可用环境变量覆盖（NOCA_DIR / WOW_DIR / OLLAMA_HOST / OLLAMA_MODEL / WHISPER_DIR / WHISPER_DEVICE / WHISPER_CUDA_DIRS）。keys 留空 = 自动（优先读游戏 WTF/Account/*/bindings-cache.wtf 里的实际绑定，读不到用内置默认）；填了则强制用这里的键。运行 `python -W ignore cfg.py` 查看每个键的生效值与来源。",
+  "_comment": "noca-agent 环境配置。路径可用环境变量覆盖（NOCA_DIR / WOW_DIR / OLLAMA_HOST / OLLAMA_MODEL / WHISPER_DIR / WHISPER_DEVICE / WHISPER_CUDA_DIRS）。keys 留空 = 自动（优先读游戏 WTF/Account/*/bindings-cache.wtf 里的实际绑定，读不到用内置默认）；填了则强制用这里的键。buffs.list = 常驻 buff 调度（德鲁伊野性印记/荆棘术；法师/术士等为预留位，填好键后 enabled 改 true 即可）。运行 `python -W ignore cfg.py` 查看每个键的生效值与来源。",
 
   "paths": {
     "noca_dir": "D:\\Programs\\noca-controllers-windows-v0.0.1",
@@ -40,6 +40,52 @@
     "pull": "",
     "form_bear": "",
     "form_cat": "",
-    "form_travel": ""
+    "form_travel": "",
+    "buff_motw": "",
+    "buff_thorns": "",
+    "buff_mage_intellect": "",
+    "buff_warlock_1": ""
+  },
+
+  "buffs": {
+    "enabled": true,
+    "list": [
+      {
+        "name": "野性印记",
+        "cls": "druid",
+        "role": "buff_motw",
+        "key": "",
+        "interval_sec": 1680,
+        "requires_humanoid": true,
+        "enabled": true
+      },
+      {
+        "name": "荆棘术",
+        "cls": "druid",
+        "role": "buff_thorns",
+        "key": "",
+        "interval_sec": 540,
+        "requires_humanoid": true,
+        "enabled": true
+      },
+      {
+        "name": "法师常驻buff",
+        "cls": "mage",
+        "role": "buff_mage_intellect",
+        "key": "",
+        "interval_sec": 1680,
+        "requires_humanoid": false,
+        "enabled": false
+      },
+      {
+        "name": "术士常驻buff",
+        "cls": "warlock",
+        "role": "buff_warlock_1",
+        "key": "",
+        "interval_sec": 1680,
+        "requires_humanoid": false,
+        "enabled": false
+      }
+    ]
   }
 }

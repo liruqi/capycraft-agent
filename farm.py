@@ -18,6 +18,8 @@
      变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
      → F1 选自己 → 按 2 → 等施法/GCD 结束 → 按 3 → 等生效，直到 HP≥90% 或被打断/没效果
      → Esc 清目标 → 变回猎豹形态
+  6.5) 常驻 buff：脱战空档（无活目标/不在战斗/不欠拾取）按 config.json 的 buffs.list 到期补
+     （德鲁伊：野性印记 6、荆棘术 g：变人形 → F1 选自己 → 按键 → Esc → 变回猎豹；预留法师/术士等其他职业）
   7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
   8) 整圈都没怪：
      - 配置了任务/目标怪（--quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
@@ -899,6 +901,79 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
     return hp >= target - 0.03
 
 
+# ---------------- 常驻 buff（德鲁伊：野性印记 6 / 荆棘术 g；预留法师/术士等其他职业） ----------------
+
+def buff_entries():
+    """启用的常驻 buff 列表（config.json 的 buffs.list，按顺序补；键取 cfg 角色对应键，取不到再用条目的 key）。
+    预留其他职业：在 cfg.ROLE_ACTIONS / config.json keys 配好按键，再把 buffs.list 里对应条目 enabled 改 true。"""
+    if not cfg.get("buffs.enabled", True):
+        return []
+    out = []
+    for e in (cfg.get("buffs.list") or []):
+        if not isinstance(e, dict) or not e.get("enabled", True):
+            continue
+        role = (e.get("role") or "").strip()
+        k = cfg.key(role) if role in cfg.ROLE_ACTIONS else ""
+        k = k or cfg._norm_key(e.get("key") or "")
+        if not k:
+            continue
+        item = dict(e)
+        item["key_resolved"] = k
+        item["name"] = (e.get("name") or role or k).strip()
+        out.append(item)
+    return out
+
+
+def buff_due(entries, last, now):
+    """到期的 buff：距上次补 ≥ interval_sec；从没补过的（last 里没有）立即到期。"""
+    due = []
+    for b in entries:
+        if b["name"] not in last:
+            due.append(b)
+            continue
+        iv = float(b.get("interval_sec") or 600)
+        if now - last[b["name"]] >= iv:
+            due.append(b)
+    return due
+
+
+def apply_buffs(ch, lp, due):
+    """脱战补常驻 buff：需要人形的先变人形 → F1 选自己 → 逐个按键（中间等 GCD）→ Esc 清目标 → 变回猎豹。
+    返回实际按过键的 buff 列表（变人形失败/按键失败的不算）。"""
+    if not due:
+        return []
+    pausectl.wait_if_paused(lp, log)
+    need_h = any(b.get("requires_humanoid") for b in due)
+    if need_h:
+        f = ensure_form(ch, lp, "humanoid")
+        if f != "humanoid":
+            log("  ! 补 buff 需要人形，但变人形失败（当前形态=%s，可能没法力）→ 稍后重试" % f, lp)
+            return []
+    ensure_fg(15, lp)
+    r = ch.key(K_SELF)                       # 选自己，保证 buff 加到自己身上
+    if not r.get("ok"):
+        fail_note(ch, r, lp, "补 buff 选自己（F1）")
+    time.sleep(0.25)
+    log("  脱战补常驻 buff：%s" % "、".join("%s(按 %s)" % (b["name"], b["key_resolved"]) for b in due), lp)
+    done = []
+    for b in due:
+        pausectl.wait_if_paused(lp, log)
+        ensure_fg(10, lp)
+        r = ch.key(b["key_resolved"])
+        if not r.get("ok"):
+            fail_note(ch, r, lp, "按 buff 键 %s " % b["key_resolved"])
+            continue
+        done.append(b)
+        time.sleep(1.8)                      # 等公共冷却（瞬发法术 1.5s GCD）结束，避免下一个键按不出来
+    press_escape(ch, lp, "补 buff 后清自己")
+    time.sleep(0.2)
+    if need_h:
+        f = ensure_form(ch, lp, "cat")
+        if f != "cat":
+            log("  ! 补完 buff 变回猎豹失败（当前形态=%s，可能法力不足）；下轮战斗前会再试" % f, lp)
+    return done
+
+
 def flee(ch, lp, seconds=7.0, why="发现精英怪"):
     """逃跑：Esc 清目标 → 转身约 180° → 按住 W 连续跑，最多 seconds 秒"""
     log("  !! %s → 清目标、转身逃跑" % why, lp)
@@ -1152,6 +1227,7 @@ def main():
     ap.add_argument("--no-name-check", action="store_true", help="不做目标名 OCR 校验（默认配置了任务/目标怪就会校验，只打任务怪）")
     ap.add_argument("--no-heal", action="store_true", help="脱战后不回血（默认 HP<90%% 会变人形选自己按 2、3 回血）")
     ap.add_argument("--heal-hp", type=float, default=None, help="脱战后回血目标血量比例，默认 0.90")
+    ap.add_argument("--no-buff", action="store_true", help="脱战不自动补常驻 buff（默认按 config.json 的 buffs.list 补，如德鲁伊野性印记/荆棘术）")
     args = ap.parse_args()
 
     cfg = {}
@@ -1241,6 +1317,13 @@ def main():
     last_drop_ts = 0.0     # 最近一次目标掉血的时间（用于判断“最近还在稳定输出”）
     if heal_hp > 0:
         log("脱战回血开启：HP < %d%% 且脱战 → 变人形、F1 选自己、先后按 2、3 回血，回完变回猎豹" % int(heal_hp * 100), lp)
+    buffs = [] if (args.no_buff or bool(cfg.get("no_buff", False))) else buff_entries()
+    buff_last = {}         # {buff 名: 上次补的时间戳}；没补过的立即到期
+    next_buff = 0.0        # 补 buff 失败后的冷却时间
+    if buffs:
+        log("常驻 buff 开启：%s（脱战无目标时到期自动变人形补，补完变回猎豹）" % "、".join(
+            "%s 按 %s 每 %.0f 分钟" % (b["name"], b["key_resolved"], float(b.get("interval_sec") or 600) / 60.0)
+            for b in buffs), lp)
 
     while time.time() - t0 < max_seconds:
         t0 += pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
@@ -1326,6 +1409,19 @@ def main():
                     log("回血失败且血量 %.0f%% 过低 → 停止（保命）" % (hp * 100), lp)
                     break
             continue
+
+        # 常驻 buff：没有活目标、不在战斗、不欠拾取时，到期就变人形补（德鲁伊：野性印记 6 / 荆棘术 g；其他职业预留）
+        if buffs and (not alive) and (not was_fighting) and (not need_loot) and (not in_combat) \
+                and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff:
+            due = buff_due(buffs, buff_last, now)
+            if due:
+                done = apply_buffs(ch, lp, due)
+                t_done = time.time()
+                for b in done:
+                    buff_last[b["name"]] = t_done
+                if len(done) < len(due):
+                    next_buff = time.time() + 30.0     # 有没补上的（按键失败/变人形失败）→ 30s 后重试
+                continue
 
         # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；正在被攻击时不校验名字、直接反击
         if alive and verified is None:
