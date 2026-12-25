@@ -46,6 +46,7 @@ import urllib.request
 
 from PIL import Image
 
+import cfg
 import mapnav as mn
 import noca
 import navigate as nv
@@ -53,8 +54,21 @@ import pfdb
 import pausectl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+OLLAMA = cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/")
+MODEL = cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M")
+
+# 动作按键（由 config.json / 游戏 bindings-cache.wtf 解析，查看：python cfg.py）
+K_FORWARD = cfg.key("forward")
+K_BACKWARD = cfg.key("backward")
+K_TURN_L = cfg.key("turn_left")
+K_TURN_R = cfg.key("turn_right")
+K_MAP = cfg.key("map")
+K_ATTACK = cfg.key("attack")
+K_PULL = cfg.key("pull")
+K_TAB = cfg.key("target_nearest")
+K_SELF = cfg.key("target_self")
+K_HEAL1 = cfg.key("heal1")
+K_HEAL2 = cfg.key("heal2")
 
 CENTER = (646, 514)            # 客户区坐标（桌面 646,520）
 CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
@@ -75,7 +89,7 @@ TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 �
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
-FORM_KEYS = {"bear": ["control", "f1"], "cat": ["control", "f3"]}   # F1 熊 F3 猎豹；再按一次取消形态 → 人形
+FORM_KEYS = {"bear": cfg.hotkey("form_bear"), "cat": cfg.hotkey("form_cat")}   # 形态切换热键（默认 Ctrl+F1 熊 / Ctrl+F3 猎豹；再按一次取消形态 → 人形）
 
 GW = None
 PID = HWND = RECT = VIS = None
@@ -241,7 +255,7 @@ def open_map(ch, lp, wait_s=3.5):
     im = mn.grab()
     if map_open(im):
         return im
-    r = ch.key("m")
+    r = ch.key(K_MAP)
     if not r.get("ok"):
         log("  按 M 失败: %s" % str(r)[:80], lp)
         ch.state = None
@@ -263,7 +277,7 @@ def close_map(ch, lp, wait_s=1.8):
         im = mn.grab()
         if not map_open(im):
             return True
-        r = ch.key("m")
+        r = ch.key(K_MAP)
         if not r.get("ok"):
             log("  关图按 M 失败: %s" % str(r)[:80], lp)
             ch.state = None
@@ -394,7 +408,7 @@ ATTACK_INTERVAL = 1000    # 连按间隔 1000ms（实测 NOCA 单次调用开销
 
 def press_one(ch, lp, presses=1, interval_ms=0):
     """按 1（攻击）：一次调用里每 interval_ms 按一下，连按 presses 次。失败时刷新状态。"""
-    r = ch.key("1", presses=presses, interval_ms=interval_ms)
+    r = ch.key(K_ATTACK, presses=presses, interval_ms=interval_ms)
     if not r.get("ok"):
         log("  按 1 失败: %s" % str(r)[:80], lp)
         ch.state = None
@@ -567,7 +581,7 @@ def _grab_bars(retry=2):
 def rotate_cam(ch, lp, px, why="转向"):
     """按 A/D 键水平转向：px>0 目标在右侧→按 D 右转；px<0 → 按 A 左转。ms = |px|*MS_PER_PX_TURN"""
     ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(px) * MS_PER_PX_TURN)))
-    return _turn_hold(ch, lp, "d" if px > 0 else "a", ms, why)
+    return _turn_hold(ch, lp, K_TURN_R if px > 0 else K_TURN_L, ms, why)
 
 
 def face_bar(ch, lp, bar, rounds=4, deadzone=DEADZONE_X):
@@ -592,7 +606,7 @@ def face_bar(ch, lp, bar, rounds=4, deadzone=DEADZONE_X):
 def find_bar_by_turning(ch, lp, steps=10, step_ms=400):
     """原地按 D 小步右转找敌人名字板（每步约 34°，10 步约一整圈）。找到返回 bar，否则 None"""
     for _ in range(steps):
-        if not _turn_hold(ch, lp, "d", step_ms, "转身找目标"):
+        if not _turn_hold(ch, lp, K_TURN_R, step_ms, "转身找目标"):
             return None
         bars = _grab_bars()
         if bars:
@@ -618,7 +632,7 @@ def reengage(ch, lp, last_bar_xy):
         # 已经正对但够不到（怪太远）→ 向前走靠近；名字板越靠上（纵向离中心越远）通常越远 → 走久一点
         dy = max(0, CENTER[1] - tb[1])
         ms = int(min(2400, max(1000, 900 + (dy - 100) * 4)))
-        r = ch.hold("w", ms)
+        r = ch.hold(K_FORWARD, ms)
         if not r.get("ok"):
             fail_note(ch, r, lp, "靠近目标：按 W ")
             time.sleep(0.3)
@@ -633,7 +647,7 @@ def reengage(ch, lp, last_bar_xy):
             nb = face_bar(ch, lp, nb) or nb
         return (nb[0], nb[1]), "turn"
     # 整圈都没看到 → 退后一点再找（怪可能贴脸/卡在背后视角盲区）
-    r = ch.hold("s", 450)
+    r = ch.hold(K_BACKWARD, 450)
     if not r.get("ok"):
         fail_note(ch, r, lp, "后退：按 S ")
     time.sleep(0.25)
@@ -642,7 +656,7 @@ def reengage(ch, lp, last_bar_xy):
         if abs(nb[0] - CENTER[0]) > DEADZONE_X:
             nb = face_bar(ch, lp, nb) or nb
         return (nb[0], nb[1]), "back"
-    r = ch.hold("w", 800)
+    r = ch.hold(K_FORWARD, 800)
     if not r.get("ok"):
         fail_note(ch, r, lp, "前进找目标：按 W ")
     time.sleep(0.25)
@@ -733,7 +747,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
         log("  ! 变人形失败 → 本次不回血", lp)
         return False
     ensure_fg(15, lp)
-    r = ch.key("f1")                      # 选自己
+    r = ch.key(K_SELF)                      # 选自己
     if not r.get("ok"):
         fail_note(ch, r, lp, "选自己（F1）")
     time.sleep(0.3)
@@ -741,7 +755,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
     for i in range(max_rounds):
         pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
-        r2 = ch.key("2")
+        r2 = ch.key(K_HEAL1)
         if not r2.get("ok"):
             fail_note(ch, r2, lp, "按 2 ")
         # 2 可能是瞬发 HoT 也可能是读条（最长 3.5s 治疗之触），等它结束再按 3，避免打断施法
@@ -750,7 +764,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
         if hp_a > 0.02 and hp_a >= target:
             break
         ensure_fg(10, lp)
-        r3 = ch.key("3")
+        r3 = ch.key(K_HEAL2)
         if not r3.get("ok"):
             fail_note(ch, r3, lp, "按 3 ")
         time.sleep(3.4)                   # 等 3 生效
@@ -791,7 +805,7 @@ def flee(ch, lp, seconds=7.0, why="发现精英怪"):
     want = int(seconds * 1000)
     while ran < want:
         seg = min(1500, want - ran)
-        r = ch.hold("w", seg)
+        r = ch.hold(K_FORWARD, seg)
         if not r.get("ok"):
             log("  逃跑时按 W 失败: %s" % str(r)[:80], lp)
             ch.state = None
@@ -805,14 +819,14 @@ def flee(ch, lp, seconds=7.0, why="发现精英怪"):
 
 def leave_area(ch, lp, turn_ms=350, walk_ms=2000):
     """右转一点并往前走一段，离开当前这片怪（用于没选到任务怪 / 放弃够不到的目标）"""
-    r = ch.hold("d", turn_ms)
+    r = ch.hold(K_TURN_R, turn_ms)
     if not r.get("ok"):
         log("  走开按 D 失败: %s" % str(r)[:80], lp)
         ch.state = None
         ch.refresh()
         time.sleep(0.3)
     time.sleep(0.2)
-    r = ch.hold("w", walk_ms)
+    r = ch.hold(K_FORWARD, walk_ms)
     if not r.get("ok"):
         log("  走开按 W 失败: %s" % str(r)[:80], lp)
         ch.state = None
@@ -824,7 +838,7 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6):
     """Tab 依次选怪；配置了目标怪时 OCR 目标框名字，不是任务怪就继续 Tab。
     返回 (是否找到, 选中的怪名)。找不到时 Esc 清目标。不按 C（由主循环统一拉怪）"""
     for i in range(max_tabs):
-        r = ch.key("tab")
+        r = ch.key(K_TAB)
         if not r.get("ok"):
             log("  按 Tab 失败: %s" % str(r)[:80], lp)
             ch.state = None
@@ -861,7 +875,7 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6):
 def scan_rotate(ch, lp, steps=10, hold_ms=420):
     """原地按 D（TURNRIGHT）分步旋转视角，约覆盖一整圈；任一步看到红血条就返回 True"""
     for i in range(steps):
-        r = ch.hold("d", hold_ms)
+        r = ch.hold(K_TURN_R, hold_ms)
         if not r.get("ok"):
             log("  按 D 转向失败: %s" % str(r)[:80], lp)
             ch.state = None
@@ -923,7 +937,7 @@ def travel_to(ch, tx, ty, lp, max_iters=10, walk_ms=8000, stop=2.5):
         im = mn.grab()
         if nv.has_enemy_bar(im):
             return "combat"
-        r = ch.hold("w", walk_ms)
+        r = ch.hold(K_FORWARD, walk_ms)
         if not r.get("ok"):
             log("  按住 W 失败: %s → 刷新状态" % str(r)[:80], lp)
             ch.state = None
@@ -1055,7 +1069,7 @@ def main():
         heal_hp = 0.0
 
     lp = os.path.join(HERE, "logs", "farm-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
-    GW = noca.game_window("Wow.exe")
+    GW = noca.game_window()
     if not GW:
         sys.exit("找不到 Wow.exe")
     PID, HWND, RECT, VIS = GW
@@ -1260,7 +1274,7 @@ def main():
             log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%%s）→ 按 C 拉怪" % (
                 (" " + nm) if nm else "（未校验名字）", t_hp_min * 100,
                 "，非任务怪但被攻击先反击" if forced else ""), lp)
-            r = ch.key("c")
+            r = ch.key(K_PULL)
             if not r.get("ok"):
                 log("  按 C 失败: %s" % str(r)[:80], lp)
                 ch.state = None
@@ -1498,7 +1512,7 @@ def main():
         # 无目标配置：随机方向往前跑一段再找
         empty_scans += 1
         log("周围没看到怪（连续第 %d 次）→ 往前跑 %dms 再找" % (empty_scans, walk_ms), lp)
-        r = ch.hold("w", walk_ms)
+        r = ch.hold(K_FORWARD, walk_ms)
         if not r.get("ok"):
             log("  按住 W 失败: %s" % str(r)[:80], lp)
             ch.state = None
@@ -1507,7 +1521,7 @@ def main():
             continue
         time.sleep(0.3)
         if empty_scans % 2 == 0:
-            ch.hold("d", 500)      # 换个方向跑
+            ch.hold(K_TURN_R, 500)      # 换个方向跑
             time.sleep(0.3)
 
     log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)

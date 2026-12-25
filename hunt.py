@@ -27,6 +27,7 @@ from PIL import Image, ImageGrab
 
 import audio
 import auto
+import cfg
 import mapnav as mn
 import noca
 import navigate as nv
@@ -70,10 +71,10 @@ class ProgressReader(threading.Thread):
         buf = io.BytesIO()
         c.save(buf, "PNG")
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        payload = {"model": os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M"),
+        payload = {"model": cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M"),
                    "messages": [{"role": "user", "content": OCR_PROMPT, "images": [b64]}],
                    "stream": False, "options": {"temperature": 0, "num_ctx": 1024, "num_predict": 8}}
-        req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=json.dumps(payload).encode("utf-8"),
+        req = urllib.request.Request(cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/") + "/api/chat", data=json.dumps(payload).encode("utf-8"),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=240) as r:
             txt = json.loads(r.read().decode("utf-8"))["message"]["content"]
@@ -122,7 +123,7 @@ def main():
     args = ap.parse_args()
 
     lp = os.path.join(HERE, "logs", "hunt-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if not gw:
         sys.exit("找不到 Wow.exe")
     pid, hwnd, rect, vis = gw
@@ -268,7 +269,7 @@ def main():
         for k in range(2):
             if noca.foreground()[0] != hwnd:
                 break
-            r = ch.hold("w", args.step_ms)
+            r = ch.hold(cfg.key("forward"), args.step_ms)
             time.sleep(0.15)
             if not r.get("ok"):
                 log("  按住 W 失败: %s" % str(r)[:80], lp)

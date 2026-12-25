@@ -26,11 +26,12 @@ import time
 
 from PIL import Image, ImageDraw
 
+import cfg
 import noca
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+OLLAMA = cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/")
+MODEL = cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M")
 LOGS = os.path.join(HERE, "logs")
 os.makedirs(LOGS, exist_ok=True)
 

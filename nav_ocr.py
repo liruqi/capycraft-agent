@@ -23,14 +23,15 @@ import urllib.request
 
 from PIL import Image, ImageGrab
 
+import cfg
 import noca
 import mapnav as mn
 import navigate as nv
 import auto
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+OLLAMA = cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/")
+MODEL = cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M")
 COORD_CROP = (600, 945, 760, 985)   # “玩家 81,59” 所在条带（整图 1292x1045）
 BAR_BOX = (520, 950, 760, 982)      # 判断坐标文字是否已出现（地图打开动画结束后才有）
 OCR_PROMPT = "只输出图中“玩家”后面的两个数字，用英文逗号分隔，如 81,59。不要输出其他内容。"
@@ -94,7 +95,7 @@ def open_map(ch, vis, lp, wait_s=3.0):
     im = mn.grab()
     if map_settled(im):
         return im
-    r = ch.key("m")
+    r = ch.key(cfg.key("map"))
     if not r.get("ok"):
         log("  按 M 失败: %s" % str(r)[:100], lp)
         return None
@@ -113,7 +114,7 @@ def close_map(ch, vis, lp, wait_s=1.5):
     for _ in range(2):
         if not map_settled(im):
             return True
-        r = ch.key("m")
+        r = ch.key(cfg.key("map"))
         if not r.get("ok"):
             log("  关图按 M 失败: %s" % str(r)[:100], lp)
         t0 = time.time()
@@ -169,7 +170,7 @@ def main():
     args = ap.parse_args()
 
     lp = os.path.join(HERE, "logs", "navocr-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if not gw:
         sys.exit("找不到 Wow.exe")
     pid, hwnd, rect, vis = gw
@@ -216,7 +217,7 @@ def main():
                 continue
 
             # 1) 前进一段（地图关着时就不能开图，直接走）
-            r = ch.hold("w", args.walk_ms)
+            r = ch.hold(cfg.key("forward"), args.walk_ms)
             if not r.get("ok"):
                 log("  按住 W 失败: %s → 刷新状态" % str(r)[:100], lp)
                 ch.state = None

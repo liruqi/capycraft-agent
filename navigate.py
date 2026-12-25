@@ -12,6 +12,7 @@ import time
 from PIL import Image
 
 import auto
+import cfg
 import mapnav as mn
 import noca
 
@@ -25,6 +26,14 @@ PX_PER_Y = 8.02
 TURN_DEG_PER_PX = 1.1
 BAR_BOX = (470, 936, 800, 968)
 CENTER = (646, 520)
+
+# 动作按键（config.json / 游戏 bindings-cache.wtf）
+K_FORWARD = cfg.key("forward")
+K_MAP = cfg.key("map")
+K_ATTACK = cfg.key("attack")
+K_PULL = cfg.key("pull")
+K_TAB = cfg.key("target_nearest")
+K_FORM_CAT = cfg.hotkey("form_cat")
 
 
 def log(msg, lp=None):
@@ -299,7 +308,7 @@ def ensure_map_open(ch, vis, lp, prior):
     for attempt in range(2):
         if map_is_open(im, prior):
             return im
-        r = ch.key("m")
+        r = ch.key(K_MAP)
         if not r.get("ok"):
             log("  按 M 失败: %s" % str(r)[:120], lp)
             return None
@@ -326,7 +335,7 @@ def ensure_map_closed(ch, vis, lp, prior):
     for _ in range(3):
         if not map_is_open(im, prior):
             return True
-        r = ch.key("m")
+        r = ch.key(K_MAP)
         if not r.get("ok"):
             log("  按 M 失败: %s" % str(r)[:120], lp)
         time.sleep(0.7)
@@ -367,7 +376,7 @@ def check_fight(ch, vis, lp):
     # 每次开打先 Tab 选一个活着的敌人（旧目标可能已死亡/超距 —— 死尸目标仍显示在目标框里，Tab 会跳过尸体）
     got = False
     for _ in range(2):
-        ch.key("tab"); time.sleep(0.45)
+        ch.key(K_TAB); time.sleep(0.45)
         if auto.has_target(grab(vis)):
             got = True
             break
@@ -376,18 +385,18 @@ def check_fight(ch, vis, lp):
         ch.drag(105, 0, "right", CENTER[0], CENTER[1], 280)
         time.sleep(0.4)
         return True
-    r = ch.key("c"); time.sleep(0.9)
+    r = ch.key(K_PULL); time.sleep(0.9)
     log("  主动拉怪：Tab 选中 → 按 C 拉怪(%s)（原形态 %s）" % ("成功" if r.get("ok") else str(r)[:80], f), lp)
     if not (f == "cat" and s < 22):
-        ch.hotkey(["control", "f3"]); time.sleep(1.1)
+        ch.hotkey(K_FORM_CAT); time.sleep(1.1)
         f2, s2 = auto.detect_form(grab(vis))
         if not (f2 == "cat" and s2 < 22):
-            ch.hotkey(["control", "f3"]); time.sleep(1.0)
+            ch.hotkey(K_FORM_CAT); time.sleep(1.0)
     n = 0
     walks = 0
     for rnd in range(7):
         for i in range(3):
-            r = ch.key("1"); time.sleep(0.75); n += 1
+            r = ch.key(K_ATTACK); time.sleep(0.75); n += 1
             if not r.get("ok"):
                 log("  按 1 失败: %s" % str(r)[:80], lp)
                 break
@@ -408,7 +417,7 @@ def check_fight(ch, vis, lp):
             if not bar:
                 continue
         log("  没打到（太远了）→ 朝目标方向走近（血条x=%.0f）" % bar[0], lp)
-        r = ch.hold("w", 850); walks += 1
+        r = ch.hold(K_FORWARD, 850); walks += 1
         time.sleep(0.2)
         if not r.get("ok"):
             log("  走近时按 W 失败: %s" % str(r)[:80], lp)
@@ -427,7 +436,7 @@ def main():
     args = ap.parse_args()
 
     lp = os.path.join(HERE, "logs", "nav-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if not gw: sys.exit("找不到 Wow.exe")
     pid, hwnd, rect, vis = gw
     mn.VIS = vis
@@ -495,7 +504,7 @@ def main():
             if not r.get("ok"):
                 ch.state = None; ch.refresh(); continue
             time.sleep(0.35)
-        r = ch.hold("w", args.step_ms)
+        r = ch.hold(K_FORWARD, args.step_ms)
         if not r.get("ok"):
             log("  按住 W 失败: %s → 刷新状态" % str(r)[:100], lp)
             ch.state = None; ch.refresh(); time.sleep(0.4); continue

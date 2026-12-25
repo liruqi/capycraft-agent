@@ -16,7 +16,9 @@ import json
 import os
 import re
 
-GAME_DIR = os.environ.get("WOW_DIR", r"D:\Games\TurtleWoW")
+import cfg
+
+GAME_DIR = cfg.get("paths.wow_dir") or os.environ.get("WOW_DIR", r"D:\Games\TurtleWoW")
 ADDONS = os.path.join(GAME_DIR, "Interface", "AddOns")
 PF = os.path.join(ADDONS, "pfQuest")
 PFT = os.path.join(ADDONS, "pfQuest-turtle")

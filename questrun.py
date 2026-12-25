@@ -23,6 +23,7 @@ import urllib.request
 
 from PIL import Image, ImageGrab
 
+import cfg
 import mapnav as mn
 import noca
 import navigate as nv
@@ -30,8 +31,16 @@ import pfdb
 import pausectl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+OLLAMA = cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/")
+MODEL = cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M")
+
+# 动作按键（由 config.json / 游戏 bindings-cache.wtf 解析，查看：python cfg.py）
+K_FORWARD = cfg.key("forward")
+K_TURN_L = cfg.key("turn_left")
+K_TURN_R = cfg.key("turn_right")
+K_AUTORUN = cfg.key("autorun")
+K_JUMP = cfg.key("jump")
+K_MAP = cfg.key("map")
 
 # 地图标定（东瘟疫之地默认“地区”视图，客户区 1234×1019）
 X_A, X_B = 0.0835, -3.95
@@ -140,7 +149,7 @@ def ensure_map(ch, tries=3):
             return True, im
         # 地图没开 → 按 M 打开（羊皮纸底色判断，避免把开着的图按关）
         if nv.map_parchment_frac(im) < 0.5:
-            r = ch.key("m")
+            r = ch.key(K_MAP)
             if not r.get("ok"):
                 log("  按 M 开图失败: %s" % str(r)[:80])
                 time.sleep(0.6)
@@ -269,7 +278,7 @@ HP_ABORT = 0.72                     # 寻路中血量掉到 72% 以下 → 停�
 
 
 def stop_autorun(ch):
-    r = ch.key("numlock")
+    r = ch.key(K_AUTORUN)
     if not r.get("ok"):
         log("  停止自动奔跑失败: %s" % str(r)[:80])
 
@@ -301,7 +310,7 @@ def map_state(ch, tries=4):
         if map_visible(im):
             return im
         # 地图没开 → 按 M；按完多等一会儿，地图渲染/名字加载有延迟
-        r = ch.key("m")
+        r = ch.key(K_MAP)
         if not r.get("ok"):
             log("  按 M 开图失败: %s" % str(r)[:80])
             time.sleep(0.6)
@@ -324,7 +333,7 @@ def _ensure_running(ch, p0):
     判定：按 NumLock 后隔 ~1s 连续两次 OCR 坐标不同 → 在跑。
     """
     for _ in range(2):
-        r = ch.key("numlock")
+        r = ch.key(K_AUTORUN)
         if not r.get("ok"):
             break
         time.sleep(1.8)
@@ -347,9 +356,9 @@ def _safety_escape(ch, why="引到怪"):
     except Exception:
         pass
     clear_target(ch)
-    ch.hold("d", 800)
+    ch.hold(K_TURN_R, 800)
     for _ in range(4):
-        ch.hold("w", 1500)
+        ch.hold(K_FORWARD, 1500)
     try:
         close_map_if_open(ch)
     except Exception:
@@ -408,13 +417,13 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                     time.sleep(0.25)
                 log("▶ 自动任务恢复")
                 if was_run:
-                    ch.key("numlock")
+                    ch.key(K_AUTORUN)
                     time.sleep(1.4)
                     mode = "autorun"
                 continue
             # --- 取位置 ---
             if mode == "hold":
-                r = ch.hold("w", 3500)
+                r = ch.hold(K_FORWARD, 3500)
                 if not r.get("ok"):
                     log("  W 前进失败: %s" % str(r)[:70])
             im = grab()
@@ -468,7 +477,7 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
             if zero >= 3:
                 if mode == "autorun":
                     log("  连续 %d 轮没位移 → 可能没在跑或卡住：跳一下，必要时切 W 模式" % zero)
-                    ch.key("space")
+                    ch.key(K_JUMP)
                 if zero >= 5:
                     log("  → 切到 W 分段前进模式")
                     mode = "hold"
@@ -478,7 +487,7 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                 err = ang_diff(wanted, heading)
                 if abs(err) >= 9.0:
                     ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(err) * TURN_MS_PER_DEG)))
-                    key = "d" if err > 0 else "a"
+                    key = K_TURN_R if err > 0 else K_TURN_L
                     r = ch.hold(key, ms)
                     if not r.get("ok"):
                         log("  转向键失败: %s" % str(r)[:70])
@@ -499,7 +508,7 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
 
 def setup_game(lp=None):
     """初始化全局窗口信息 + 让游戏在前台。返回 (ch, hwnd) 或 (None, None)"""
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if not gw:
         log("✗ 找不到 Wow.exe 窗口")
         return None, None
@@ -521,7 +530,7 @@ def setup_game(lp=None):
 def close_map_if_open(ch):
     im = grab()
     if nv.map_parchment_frac(im) > 0.5:
-        ch.key("m")
+        ch.key(K_MAP)
         time.sleep(1.2)
 
 

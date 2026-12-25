@@ -1,0 +1,45 @@
+{
+  "_comment": "noca-agent 环境配置。路径可用环境变量覆盖（NOCA_DIR / WOW_DIR / OLLAMA_HOST / OLLAMA_MODEL / WHISPER_DIR / WHISPER_DEVICE / WHISPER_CUDA_DIRS）。keys 留空 = 自动（优先读游戏 WTF/Account/*/bindings-cache.wtf 里的实际绑定，读不到用内置默认）；填了则强制用这里的键。运行 `python -W ignore cfg.py` 查看每个键的生效值与来源。",
+
+  "paths": {
+    "noca_dir": "D:\\Programs\\noca-controllers-windows-v0.0.1",
+    "wow_dir": "D:\\Games\\TurtleWoW",
+    "ollama_host": "http://127.0.0.1:11434",
+    "ollama_model": "qwen3-vl:4b-instruct-q4_K_M",
+    "whisper_dir": "models/faster-whisper-small",
+    "whisper_cuda_dirs": [
+      "D:/Programs/Ollama/lib/ollama/cuda_v12",
+      "D:/Programs/Ollama/lib/ollama"
+    ],
+    "whisper_device": "auto"
+  },
+
+  "game": {
+    "process": "Wow.exe"
+  },
+
+  "bindings": {
+    "enabled": true,
+    "account": "",
+    "file": ""
+  },
+
+  "keys": {
+    "forward": "",
+    "backward": "",
+    "turn_left": "",
+    "turn_right": "",
+    "autorun": "",
+    "jump": "",
+    "target_nearest": "",
+    "target_self": "",
+    "map": "",
+    "attack": "",
+    "heal1": "",
+    "heal2": "",
+    "pull": "",
+    "form_bear": "",
+    "form_cat": "",
+    "form_travel": ""
+  }
+}

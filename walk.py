@@ -25,11 +25,12 @@ import urllib.request
 from PIL import Image
 
 import arrow as arrow_mod
+import cfg
 import noca
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-MODEL = os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+OLLAMA = cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/")
+MODEL = cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M")
 BASE_ANGLE = 19.8  # 箭头正对前方时的测量基线（由实测截图标定）
 TURN_GAIN = 1.15   # 每度偏角需要拖拽的像素数（实测 110px ≈ 88°）
 DIST_BOX = (560, 640, 800, 700)  # 距离文字区域（游戏窗口坐标）
@@ -72,7 +73,7 @@ def read_distance(im, ctx=2048):
 
 def grab(name):
     """截取游戏窗口，必要时切前台。返回 (im, sid, crop)"""
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if gw:
         pid, hwnd, rect, vis = gw
         if noca.foreground()[0] != hwnd:

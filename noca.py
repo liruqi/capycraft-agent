@@ -14,8 +14,10 @@ import urllib.request
 
 from PIL import Image
 
+import cfg
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = os.environ.get("NOCA_DIR", r"D:\Programs\noca-controllers-windows-v0.0.1")
+PKG = cfg.get("paths.noca_dir") or os.environ.get("NOCA_DIR", r"D:\Programs\noca-controllers-windows-v0.0.1")
 CRED = os.environ.get("NOCA_CRED_DIR", os.path.join(PKG, "credentials"))
 
 
@@ -138,9 +140,9 @@ def screen_size():
     return _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
 
 
-def game_window(exe_name="Wow.exe"):
-    """返回 (pid, hwnd, rect, visible_rect)：visible_rect 是窗口与屏幕的交集 (x,y,w,h)"""
-    pid = find_pid_by_name(exe_name)
+def game_window(exe_name=None):
+    """返回 (pid, hwnd, rect, visible_rect)：visible_rect 是窗口与屏幕的交集 (x,y,w,h)。exe_name 默认读 config.json 的 game.process。"""
+    pid = find_pid_by_name(exe_name or cfg.get("game.process", "Wow.exe"))
     if not pid:
         return None
     wins = [w for w in find_windows(pid) if w[3] and w[2][2] > 200 and w[2][3] > 200]

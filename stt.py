@@ -13,8 +13,10 @@ import time
 
 import numpy as np
 
+import cfg
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.environ.get("WHISPER_DIR", os.path.join(HERE, "models", "faster-whisper-small"))
+MODEL_DIR = cfg.get("paths.whisper_dir") or os.environ.get("WHISPER_DIR", os.path.join(HERE, "models", "faster-whisper-small"))
 SR = 16000
 PROMPT = "魔兽世界游戏指令：找NPC交任务，杀戮的理由，打怪，回血，走到坐标。"
 
@@ -22,7 +24,7 @@ _model = None
 _model_lock = threading.Lock()
 
 
-CUDA_DLL_DIRS = os.environ.get("WHISPER_CUDA_DIRS", r"D://Programs//Ollama//lib//ollama//cuda_v12;D://Programs//Ollama//lib//ollama").split(";")
+CUDA_DLL_DIRS = cfg.get("paths.whisper_cuda_dirs") or []
 
 
 def _prepare_cuda_dlls():
@@ -47,7 +49,7 @@ def load_model():
         if not os.path.isdir(MODEL_DIR):
             raise RuntimeError("找不到语音模型目录: %s" % MODEL_DIR)
         last = None
-        if os.environ.get("WHISPER_DEVICE", "auto") != "cpu":
+        if (cfg.get("paths.whisper_device") or "auto") != "cpu":
             try:
                 m = WhisperModel(MODEL_DIR, device="cuda", compute_type="float16")
                 # 触发一次真实加载，GPU 库缺失会在这里报错

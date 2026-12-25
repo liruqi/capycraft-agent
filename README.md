@@ -57,81 +57,204 @@ flowchart LR
 
 ---
 
-## 环境要求
+## 环境准备（Windows）
 
-| 组件 | 说明 |
-|---|---|
-| 系统 | Windows 10 / 11 (x64)（大量依赖 Win32 API：全局热键、窗口前台、截图） |
-| Python | 3.11+（实测 3.13） |
-| NOCA controllers `v0.0.1` | 需运行 `computer_controller`（HTTPS `localhost:8000`，自签证书 + Bearer token） |
-| Ollama | 本地运行，模型 `qwen3-vl:4b-instruct-q4_K_M`（可用环境变量覆盖） |
-| 游戏 | Turtle WoW 客户端（进程 `Wow.exe`），**客户区 1234×1023**（本仓库所有坐标常量基于此标定） |
-| 插件 | `pfQuest` / `pfQuest-turtle`（读取任务与刷新点数据）；`ShaguPlates`（姓名板精英后缀） |
-| 麦克风 | 语音指令功能需要（缺省时仍可手动打字） |
+| 组件 | 作用 | 检查方式 |
+|---|---|---|
+| NOCA controllers `v0.0.1` | 接收键鼠/截图 HTTP 请求（`localhost:8000`） | `python -W ignore cfg.py` 的 `noca_dir`；`python -c "import noca; print(noca.foreground())"` |
+| Ollama + `qwen3-vl:4b-instruct-q4_K_M` | 看截图做 OCR（任务名、怪物名、坐标、进度） | `curl http://127.0.0.1:11434/api/tags` |
+| Python 3.11+ | 运行脚本 | `python -V` |
+| faster-whisper small | 语音指令的本地中英识别 | `models/faster-whisper-small/model.bin` 存在 |
+| Turtle WoW 客户端 | 游戏本体（进程 `Wow.exe`，**客户区 1234×1023**） | `python -c "import noca; print(noca.game_window())"` |
+| pfQuest / pfQuest-turtle | `pfdb.py` 读取任务、目标怪、刷新坐标 | `python -W ignore pfdb.py` |
+| ShaguPlates | 姓名板样式（粉红条 + 右侧黑边 + 精英后缀） | 游戏内姓名板可见 |
+| 麦克风（可选） | `voicecmd.py` 语音听写 | 无也可手动打字 |
 
----
+> 所有路径都写在仓库根目录的 [`config.json`](#配置-configjson) 里，改完用 `python -W ignore cfg.py` 检查。
 
-## 安装
+### 1. 安装并启动 NOCA controllers
+
+1. 取得 `noca-controllers-windows-v0.0.1` 发行包，解压到例如 `D:\Programs\noca-controllers-windows-v0.0.1`：
+   ```text
+   noca-controllers-windows-v0.0.1\
+     browser_controller.exe  computer_controller.exe  terminal_controller.exe
+     run_executables.bat     start-noca.bat           stop-noca.bat
+     credentials\            service-auth-token  server-cert.pem  server-key.pem
+   ```
+   仓库里的 [`noca-controllers/`](noca-controllers/) 存放了该发行包自带的两个启停脚本原样副本（`start-noca.bat`、`stop-noca.bat`），缺文件时可拷回去对照。
+2. 启动（双击或在 cmd 中运行）：
+   ```bat
+   cd /d D:\Programs\noca-controllers-windows-v0.0.1
+   start-noca.bat
+   ```
+   - `start-noca.bat` 会设置 `NOCA_SERVICE_AUTH_TOKEN_FILE` / `NOCA_SERVICE_TLS_*_FILE` 等环境变量，再调 `run_executables.bat` 依次拉起 **8000 Computer Interaction**、**8001 Browser Use**、**8002 Terminal Use** 三个服务；若 8000/8001/8002 已在监听则直接退出（不会重复重启）。
+   - 停止：`stop-noca.bat`（按进程名结束三个 controller）。
+   - 第一次运行若弹出 Windows 防火墙提示，允许「专用网络」即可；这些服务只应监听本机回环，不要映射到公网。
+3. 验证端口与权限：
+   ```powershell
+   netstat -an | findstr ":8000 "
+   python -W ignore -c "import noca; print(noca.BASE, len(noca.TOKEN)); print(noca.foreground())"
+   ```
+   能打印 `https://localhost:8000 43` 以及一个窗口句柄即正常（token 从 `credentials\service-auth-token` 读取，自签证书为 `credentials\server-cert.pem`）。
+4. 安装位置不同：修改 `config.json` 的 `paths.noca_dir`（或环境变量 `NOCA_DIR`）；凭据在别处时用 `NOCA_CRED_DIR` / `NOCA_TOKEN_FILE` / `NOCA_CA` 单独指定。
+
+### 2. 安装 Ollama 并拉取视觉模型
 
 ```powershell
-git clone <your-repo-url> noca-agent
-cd noca-agent
+# 安装 Ollama for Windows 后（默认监听 127.0.0.1:11434）
+ollama pull qwen3-vl:4b-instruct-q4_K_M
+ollama serve            # 若托盘版已在运行则无需重复
+curl http://127.0.0.1:11434/api/tags     # 应列出 qwen3-vl:4b-instruct-q4_K_M
+```
+
+- 模型约 3GB，需独显显存 ≥ 4GB 左右；CPU 推理也能跑，但每次 OCR 会很慢。
+- 换模型 / 换地址：改 `config.json` 的 `paths.ollama_model` / `paths.ollama_host`（或 `OLLAMA_MODEL` / `OLLAMA_HOST`）。
+- 语音识别会借用 Ollama 目录里的 CUDA 运行库（默认 `D:/Programs/Ollama/lib/ollama/cuda_v12`、`D:/Programs/Ollama/lib/ollama`）。Ollama 装在别处时把 `paths.whisper_cuda_dirs` 改成实际路径；实在没有 GPU 库则把 `paths.whisper_device` 设为 `"cpu"`（能跑，但一句要 5–10 秒）。
+
+### 3. 安装 Python 依赖
+
+```powershell
+cd /d <仓库目录>\noca-agent
+python -V                 # 3.11+（实测 3.13）
 pip install -r requirements.txt
 ```
 
-### 1. 启动 NOCA controller
+- 必需：`Pillow`、`numpy`、`SoundCard`、`faster-whisper`、`huggingface_hub`
+- 可选：`pypinyin`（任务名同音字容错）、`opencc-python-reimplemented`（繁简转换，需取消 requirements 注释）、`pywin32`（只用于合成测试音）
+- 验证：`python -W ignore cfg.py` 能正常输出配置表。
 
-```bat
-cd /d D:\Programs\noca-controllers-windows-v0.0.1
-start-noca.bat
-```
-
-需要 `credentials\service-auth-token` 与 `credentials\server-cert.pem`（由 NOCA 安装时生成）。
-目录不同时用环境变量 `NOCA_DIR` 指过去即可（详见下方「配置」）。
-
-### 2. 启动 Ollama
-
-```bat
-cd /d D:\Programs\Ollama
-set OLLAMA_DEBUG=1
-ollama.exe serve
-```
-
-确认模型已就绪：`curl http://127.0.0.1:11434/api/tags`。
-
-### 3. 下载语音识别模型
+### 4. 下载语音识别模型（不用语音可跳过）
 
 ```powershell
 python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', local_dir='models/faster-whisper-small')"
 ```
 
-- 模型约 483 MB，已加入 `.gitignore`，不入库。
-- 访问 HuggingFace 不便时：`$env:HF_ENDPOINT='https://hf-mirror.com'` 再执行上面的命令。
+- 约 483 MB，`models/` 已在 `.gitignore`，不入库。
+- 访问 HuggingFace 不便时先 `$env:HF_ENDPOINT='https://hf-mirror.com'` 再执行。
 - 若启动报 `preprocessor_config.json` 相关错误，把该文件内容改为：
+  ```json
+  {"chunk_length": 30, "feature_extractor_type": "WhisperFeatureExtractor", "feature_size": 80, "hop_length": 160, "n_fft": 400, "nb_max_frames": 3000, "padding_side": "right", "padding_value": 0.0, "return_attention_mask": false, "sampling_rate": 16000}
+  ```
+- 快速验证：`python -W ignore stt.py --seconds 6`（对着麦克风说一句话，返回识别文本）；或 `python -W ignore stt.py --file some.wav`。
 
-```json
-{"chunk_length": 30, "feature_extractor_type": "WhisperFeatureExtractor", "feature_size": 80, "hop_length": 160, "n_fft": 400, "nb_max_frames": 3000, "padding_side": "right", "padding_value": 0.0, "return_attention_mask": false, "sampling_rate": 16000}
+### 5. 准备游戏客户端与插件
+
+1. **游戏目录**：Turtle WoW（`Wow.exe`），把路径写进 `config.json` → `paths.wow_dir`（默认 `D:\Games\TurtleWoW`）。
+2. **必需插件**（放入 `Interface\AddOns\`）：
+   - `pfQuest` 与 `pfQuest-turtle`：`pfdb.py` 直接解析其 `db\quests*.lua`、`db\units*.lua`（任务目标、怪物刷新点、NPC 名称与坐标）。没有它们仍可用 `farm.py --mob 怪名`，但 `--quest-id`、`找npc交任务：[任务名]` 不可用。
+   - `ShaguPlates`：姓名板样式（粉红血条 + 右侧纯黑 + 等级区精英后缀 `+ / R+ / R`），`farm.py` 的姓名板/精英检测按它适配。
+3. **窗口与画面**：
+   - 游戏设为**窗口化**，客户区必须为 **1234×1023**（本仓库所有截图裁剪坐标、血条/姓名板像素阈值都按它标定；桌面偏移 `(0,6)` 时全屏窗口在 1280×1024 桌面上正好是这个尺寸）。换分辨率或 UI 缩放需要重调 `farm.py` / `navigate.py` / `questrun.py` 顶部的像素常量。
+   - 游戏语言：简体中文（OCR 提示词按中文写）；关闭会遮挡画面的插件提示。
+   - 开启**名称板/敌对姓名板**（默认 `V` 循环切换，保证打怪时能看到怪头上的名字和血条）。
+   - 推荐开启**自动拾取**，并在 `farm.py` 加 `--no-verify`（否则每次拾取要等聊天框 OCR 确认）；不开自动拾取则保持默认，靠右键逐个点位拾取。
+   - 游戏窗口保持在前台（被别的窗口抢焦点时程序会尝试切回，切不回去则返回 `not_foreground` 停手）。
+4. **按键**：程序默认按**游戏默认键位**操作——`W/S` 前进/后退、`A/D` 左右转向、`NumLock` 自动奔跑、`M` 世界地图、`Tab` 选最近敌人、`1` 攻击、`2`/`3` 回血、`C` 拉怪（`ACTIONBUTTON8`）、`F1` 选自己、`Ctrl+F1`/`Ctrl+F3` 形态切换。
+   - 启动时会**自动读取 `WTF\Account\<账号>\bindings-cache.wtf`**（`config.json` 里 `bindings.account` 留空 = 自动取最近修改的账号文件），把每个绑定动作映射成 NOCA 键名，所以你在游戏里改键位，脚本会跟着变。
+   - 同一个动作绑了多个键（如 `W` 和 `↑` 都是 `MOVEFORWARD`）时，优先用与内置默认相同的那个，其次单字母/数字键。
+   - 想强制指定某个键，就在 `config.json` 的 `keys` 里填（如 `"forward": "w"`）；`bindings.enabled` 设为 `false` 可完全忽略游戏绑定。
+
+### 6. 环境自检
+
+```powershell
+python -W ignore cfg.py
 ```
+
+输出应类似：
+
+```text
+配置文件: ...\noca-agent\config.json (已加载)
+
+[paths]
+  noca_dir           D:\Programs\noca-controllers-windows-v0.0.1
+  wow_dir            D:\Games\TurtleWoW
+  ollama_host        http://127.0.0.1:11434
+  ollama_model       qwen3-vl:4b-instruct-q4_K_M
+  whisper_dir        ...\noca-agent\models/faster-whisper-small
+  ...
+
+[bindings]
+  文件: D:\Games\TurtleWoW\WTF\Account\<账号>\bindings-cache.wtf
+
+[keys]  角色 → 生效键（来源）
+  forward         w              游戏绑定
+  backward        s              游戏绑定
+  turn_left       a              游戏绑定
+  turn_right      d              游戏绑定
+  autorun         numlock        游戏绑定
+  ...
+```
+
+- `[bindings]` 显示「未找到」时，按键会回退到 `config.json` 的 `keys` 或内置默认（仍然可用，只是游戏改键不会同步）。
+- 再确认一次游戏窗口：`python -W ignore -c "import noca; print(noca.game_window())"`，返回的 `visible_rect` 末尾两项应为 `1234, 1019` 左右（客户区宽 1234）。
 
 ---
 
-## 配置
+## 配置（config.json）
 
-所有路径/地址都可用环境变量覆盖，默认值即开发机布局：
+仓库根目录的 [`config.json`](config.json) 是唯一的环境配置文件；环境变量（兼容旧用法）优先级更高：
 
-| 环境变量 | 默认值 | 作用 |
-|---|---|---|
-| `NOCA_DIR` | `D:\Programs\noca-controllers-windows-v0.0.1` | NOCA 安装目录（从中找 `credentials/`） |
-| `NOCA_CRED_DIR` | `<NOCA_DIR>\credentials` | 单独指定凭据目录 |
-| `NOCA_TOKEN` / `NOCA_TOKEN_FILE` | 读 `credentials/service-auth-token` | Bearer token |
-| `NOCA_CA` | `credentials/server-cert.pem` | 自签证书路径（缺失时降级为跳过校验） |
-| `NOCA_BASE` | `https://localhost:8000` | controller 地址 |
-| `WOW_DIR` | `D:\Games\TurtleWoW` | 游戏目录，`pfdb.py` 从 `Interface/AddOns` 读 pfQuest 数据 |
-| `OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama 服务地址 |
-| `OLLAMA_MODEL` | `qwen3-vl:4b-instruct-q4_K_M` | 视觉 / OCR 模型 |
-| `WHISPER_DIR` | `models/faster-whisper-small` | faster-whisper 模型目录 |
-| `WHISPER_DEVICE` | `auto` | 设 `cpu` 强制 CPU（慢很多）；默认优先 CUDA |
-| `WHISPER_CUDA_DIRS` | `D:/Programs/Ollama/lib/ollama/cuda_v12;D:/Programs/Ollama/lib/ollama` | 借用的 CUDA/cuDNN DLL 目录（json 分号分隔） |
+```json
+{
+  "paths": {
+    "noca_dir": "D:\\Programs\\noca-controllers-windows-v0.0.1",
+    "wow_dir": "D:\\Games\\TurtleWoW",
+    "ollama_host": "http://127.0.0.1:11434",
+    "ollama_model": "qwen3-vl:4b-instruct-q4_K_M",
+    "whisper_dir": "models/faster-whisper-small",
+    "whisper_cuda_dirs": ["D:/Programs/Ollama/lib/ollama/cuda_v12", "D:/Programs/Ollama/lib/ollama"],
+    "whisper_device": "auto"
+  },
+  "game": { "process": "Wow.exe" },
+  "bindings": { "enabled": true, "account": "", "file": "" },
+  "keys": { "forward": "", "backward": "", ... }
+}
+```
+
+### 路径 / 服务
+
+| 配置项 | 环境变量 | 默认 | 说明 |
+|---|---|---|---|
+| `paths.noca_dir` | `NOCA_DIR` | `D:\Programs\noca-controllers-windows-v0.0.1` | NOCA 安装目录（从中找 `credentials/`） |
+| `paths.wow_dir` | `WOW_DIR` | `D:\Games\TurtleWoW` | 游戏目录（`pfdb.py` 读 `Interface/AddOns`） |
+| `paths.ollama_host` | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama 地址 |
+| `paths.ollama_model` | `OLLAMA_MODEL` | `qwen3-vl:4b-instruct-q4_K_M` | 视觉 / OCR 模型 |
+| `paths.whisper_dir` | `WHISPER_DIR` | `models/faster-whisper-small`（相对本目录） | 语音模型目录 |
+| `paths.whisper_device` | `WHISPER_DEVICE` | `auto` | `auto`=优先 GPU；`cpu`=强制 CPU |
+| `paths.whisper_cuda_dirs` | `WHISPER_CUDA_DIRS`（分号分隔） | Ollama 自带 `cuda_v12` 目录 | STT 借用的 cuBLAS/cuDNN 目录 |
+| `game.process` | — | `Wow.exe` | 游戏进程名 |
+| `bindings.enabled` | — | `true` | 是否从游戏 `bindings-cache.wtf` 读取按键 |
+| `bindings.account` | — | `""` | 指定账号目录名；留空 = 取最近修改的 |
+| `bindings.file` | — | `""` | 直接指定 `bindings-cache.wtf` 路径 |
+
+另外几个 NOCA 连接项不走 `config.json`，仍用环境变量：`NOCA_CRED_DIR`（凭据目录，默认 `<noca_dir>\credentials`）、`NOCA_TOKEN` / `NOCA_TOKEN_FILE`、`NOCA_CA`、`NOCA_BASE`（默认 `https://localhost:8000`）。
+
+### 动作按键（`keys`）
+
+`keys` 每个角色的值留空表示「自动」；填写则**强制**使用该键（可写 `a`、`1`、`ctrl+f3` 等，大小写不限）。
+自动顺序：**游戏绑定（`bindings-cache.wtf`）→ 内置默认**。
+
+| 角色 | 对应游戏绑定动作 | 内置默认 | 用途 |
+|---|---|---|---|
+| `forward` | `MOVEFORWARD` | `w` | 前进 / 靠近目标 |
+| `backward` | `MOVEBACKWARD` | `s` | 后退（怪贴脸/找回来） |
+| `turn_left` | `TURNLEFT` | `a` | 左转（把目标转回正前方） |
+| `turn_right` | `TURNRIGHT` | `d` | 右转（同上 / 找怪转圈） |
+| `autorun` | `TOGGLEAUTORUN` | `numlock` | 自动奔跑（寻路） |
+| `jump` | `JUMP` | `space` | 卡住时跳一下 |
+| `target_nearest` | `TARGETNEARESTENEMY` | `tab` | 选中最近的敌人 |
+| `target_self` | `TARGETSELF` | `f1` | 选中自己（回血） |
+| `map` | `TOGGLEWORLDMAP` | `m` | 开关世界地图 |
+| `attack` | `ACTIONBUTTON1` | `1` | 猫形态输出技能 |
+| `heal1` | `ACTIONBUTTON2` | `2` | 回血技能 1（HoT / 读条） |
+| `heal2` | `ACTIONBUTTON3` | `3` | 回血技能 2 |
+| `pull` | `ACTIONBUTTON8` | `c` | 拉怪技能（远程 / 月火等） |
+| `form_bear` | `SHAPESHIFTBUTTON1` | `ctrl+f1` | 熊形态（与 `form_bear` 再按一次取消 → 人形） |
+| `form_cat` | `SHAPESHIFTBUTTON3` | `ctrl+f3` | 猎豹形态（再按一次取消 → 人形） |
+| `form_travel` | `SHAPESHIFTBUTTON4` | `ctrl+f4` | 旅行形态（保留） |
+
+> 说明：`Esc`（清目标 / 关菜单）与全局热键 `Alt+C`（语音弹窗）、`Alt+Z`（暂停）不参与这套映射。
+> 注意游戏默认 `Alt+Z` 是「隐藏界面」，而 `Alt+Z` 被我们的全局暂停热键拦截，按下只切换暂停、不会隐藏界面。
 
 `farm.json` 示例（`farm.py --config farm.json`）：
 
@@ -242,6 +365,8 @@ python -W ignore questrun.py goto 77 58
 
 ```text
 noca-agent/
+├── config.json      ⭐ 环境配置（NOCA/游戏/Ollama/语音模型路径 + 按键）
+├── cfg.py           ⭐ 统一配置加载：config.json + 环境变量 + 游戏 bindings-cache.wtf
 ├── farm.py          ⭐ 自动农场主程序（打怪 / 拾取 / 回血 / 换点 / 逃跑）
 ├── questrun.py      ⭐ 按任务/NPC/坐标寻路的执行器（NumLock 奔跑 + A/D 纠偏）
 ├── voicecmd.py      ⭐ 语音/文字控制台（Alt+C 弹窗 + STT + 派发）
@@ -259,7 +384,10 @@ noca-agent/
 ├── agent.py         截图 → qwen3-vl 读屏翻译 / 规划动作
 ├── walk.py          最早的原型（已被 auto.py 取代）
 ├── farm.json        farm 配置示例
-├── requirements.txt
+├── requirements.txt Python 依赖
+├── noca-controllers/   NOCA v0.0.1 发行包的启停脚本副本
+│   ├── start-noca.bat  启动 8000/8001/8002 三个 controller（设 token/TLS 环境变量后调 run_executables.bat）
+│   └── stop-noca.bat   停止三个 controller
 ├── templates/       形态头像模板（humanoid / cat / bear / travel / aquatic）
 ├── NOTES.md         开发过程、实测标定与排错记录
 └── README.md

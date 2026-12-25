@@ -19,6 +19,7 @@ import time
 from PIL import Image, ImageDraw, ImageGrab
 
 import arrow as arrow_mod
+import cfg
 import noca
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -144,10 +145,10 @@ def read_distance(im):
     buf = io.BytesIO()
     crop.save(buf, "PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    payload = {"model": os.environ.get("OLLAMA_MODEL", "qwen3-vl:4b-instruct-q4_K_M"),
+    payload = {"model": cfg.get("paths.ollama_model", "qwen3-vl:4b-instruct-q4_K_M"),
                "messages": [{"role": "user", "content": "只输出图片里“距离:”后面的数字，不要输出其他任何内容。", "images": [b64]}],
                "stream": False, "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 8}}
-    req = urllib.request.Request(os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/") + "/api/chat",
+    req = urllib.request.Request(cfg.get("paths.ollama_host", "http://127.0.0.1:11434").rstrip("/") + "/api/chat",
                                  data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=180) as r:
@@ -173,7 +174,7 @@ def main():
     args = ap.parse_args()
 
     lp = os.path.join(HERE, "logs", "auto-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
-    gw = noca.game_window("Wow.exe")
+    gw = noca.game_window()
     if not gw:
         sys.exit("找不到 Wow.exe 窗口")
     pid, hwnd, rect, vis = gw

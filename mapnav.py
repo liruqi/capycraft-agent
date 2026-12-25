@@ -8,6 +8,7 @@
 import math
 import time
 
+import cfg
 import noca
 from PIL import ImageGrab
 
@@ -164,7 +165,7 @@ def open_map(ch=None):
     if ch is None:
         ch = Chain()
         ch.refresh()
-    r = ch.key("m")
+    r = ch.key(cfg.key("map"))
     time.sleep(0.9)
     return r
 
