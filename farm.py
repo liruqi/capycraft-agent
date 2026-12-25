@@ -11,11 +11,11 @@
        成功击中过目标后 → 停止后退、原地打（避免后退引更多怪）
      - 连续修正 14 次仍打不到 → Esc 放弃并走开
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
-  5) 刚打死（上一轮目标还在打，现在目标框空了）→ 在怪死的位置右键拾取（多点位尝试）
-  6) 脱战回血：没有活目标 / 不在战斗 / 不欠拾取 且 HP < 90% →
+  5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
+  6) 回血：启动脚本 / 战斗结束 / 逃跑过程中及脱战后，只要没在战斗且 HP < 90% →
      变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
-     → F1 选自己 → 按 2 → 等施法/GCD 结束 → 按 3 → 等生效，直到 HP≥90% 或被打断/没效果
-     → Esc 清目标 → 变回猎豹形态
+     → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效，直到 HP≥90% 或被打断/没效果
+     → Esc 清目标 → 变回猎豹形态（回血优先于寻怪/拾取/buff）
   6.5) 常驻 buff：脱战空档（无活目标/不在战斗/不欠拾取）按 config.json 的 buffs.list 到期补
      （德鲁伊：野性印记 6、荆棘术 g：变人形 → F1 选自己 → 按键 → Esc → 变回猎豹；预留法师/术士等其他职业）
   7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
@@ -23,8 +23,9 @@
      - 配置了任务/目标怪（--quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
        读出目标怪刷新坐标，聚成区域，选离自己最近的区域，用地图坐标 OCR 导航走过去再找；
      - 没配置 → 随机方向往前跑一段再找（周围随机选择敌对目标）
-  9) 战斗中血量 <30%：若目标 HP >90% → 按 NumLock 保持奔跑拉开距离，脱战（5s 没再掉血）后停下回血；
-     否则按原方式逃跑保命；跑完脱战了由第 6 步回血
+  9) 战斗中只考虑“打”或“跑”，不考虑任务目标/名字/拾取/buff/回血：
+     - 低血量(<30%)且目标 HP >90% → 按 NumLock 保持奔跑拉开距离，脱战（5s 没再掉血）后停下回血；
+     - 其余低血量情况一律优先把当前目标打完，战斗结束/逃跑后再回血、再找下一个任务目标
 
 用法:
   python -W ignore farm.py --quest-id 6042 --max-seconds 1800
@@ -71,6 +72,7 @@ K_TAB = cfg.key("target_nearest")
 K_SELF = cfg.key("target_self")
 K_HEAL1 = cfg.key("heal1")
 K_HEAL2 = cfg.key("heal2")
+K_HUMAN_HEAL = K_ATTACK             # 人形态动作条 1 号位是治疗法术（猫形态 1 号位是攻击，物理上是同一个键）
 
 CENTER = (646, 514)            # 客户区坐标（桌面 646,520）
 CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
@@ -96,6 +98,7 @@ VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（�
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
+HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
 FORM_KEYS = {"bear": cfg.hotkey("form_bear"), "cat": cfg.hotkey("form_cat")}   # 形态切换热键（默认 Ctrl+F1 熊 / Ctrl+F3 猎豹；再按一次取消形态 → 人形）
 
 GW = None
@@ -874,47 +877,46 @@ def ensure_form(ch, lp, want, tries=6):
     return f
 
 
-def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
-    """脱战回血：变人形 → F1 选自己 → 按 2（等施法/GCD 结束）→ 按 3（等生效）→ 看血量；
-    直到 HP≥target、或没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量"""
+def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
+    """回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
+    直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量"""
     im = mn.grab()
     hp0 = hp_fraction(im)
-    log("  脱战血量 %.0f%%（当前形态=%s）→ 变身人形，选自己，先后按 2、3 回血" % (hp0 * 100, form_of(im)), lp)
+    log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
     if ensure_form(ch, lp, "humanoid") != "humanoid":
         log("  ! 变人形失败 → 本次不回血", lp)
         return False
     ensure_fg(15, lp)
     r = ch.key(K_SELF)                      # 选自己
     if not r.get("ok"):
-        fail_note(ch, r, lp, "选自己（F1）")
+        fail_note(ch, r, lp, "选自己（%s）" % K_SELF)
     time.sleep(0.3)
     last = hp0
+    stagnant = 0
     for i in range(max_rounds):
         pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
-        r2 = ch.key(K_HEAL1)
+        r2 = ch.key(K_HUMAN_HEAL)
         if not r2.get("ok"):
-            fail_note(ch, r2, lp, "按 2 ")
-        # 2 可能是瞬发 HoT 也可能是读条（最长 3.5s 治疗之触），等它结束再按 3，避免打断施法
-        time.sleep(3.7)
-        hp_a = hp_fraction(mn.grab())
-        if hp_a > 0.02 and hp_a >= target:
-            break
-        ensure_fg(10, lp)
-        r3 = ch.key(K_HEAL2)
-        if not r3.get("ok"):
-            fail_note(ch, r3, lp, "按 3 ")
-        time.sleep(3.4)                   # 等 3 生效
+            fail_note(ch, r2, lp, "按 %s 回血" % K_HUMAN_HEAL)
+        time.sleep(3.7)                   # 等读条（治疗之触最长 3.5s）+ 生效
         hp = hp_fraction(mn.grab())
         if hp <= 0.02:                    # 偶发读不到血条 → 再截一次
             time.sleep(0.35)
             hp = hp_fraction(mn.grab())
-        log("  回血第 %d 轮：按 2 → 按 3 后 HP %.0f%%" % (i + 1, hp * 100), lp)
+        log("  回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
         if hp > 0.02 and hp >= target:
             break
         if hp > 0.02 and hp < last - 0.05:
             log("  ! 回血期间血量反而下降（遭到攻击）→ 停止回血", lp)
             break
+        if hp > 0.02 and hp <= last + 0.01:
+            stagnant += 1
+            if stagnant >= 2:
+                log("  ! 连续按 %s 血量没有变化 → 停止回血" % K_HUMAN_HEAL, lp)
+                break
+        else:
+            stagnant = 0
         if hp > 0.02:
             last = hp
     im = mn.grab()
@@ -1305,7 +1307,7 @@ def main():
     ap.add_argument("--stop-ms", type=int, default=0, help="调试：最多跑多少毫秒后退出（0=不限）")
     ap.add_argument("--no-verify", action="store_true", help="不做聊天框 OCR 拾取确认")
     ap.add_argument("--no-name-check", action="store_true", help="不做目标名 OCR 校验（默认配置了任务/目标怪就会校验，只打任务怪）")
-    ap.add_argument("--no-heal", action="store_true", help="脱战后不回血（默认 HP<90%% 会变人形选自己按 2、3 回血）")
+    ap.add_argument("--no-heal", action="store_true", help="不回血（默认 HP<90%% 时启动/战斗结束/逃跑后/脱战都会变人形按 1 回血）")
     ap.add_argument("--heal-hp", type=float, default=None, help="脱战后回血目标血量比例，默认 0.90")
     ap.add_argument("--no-buff", action="store_true", help="脱战不自动补常驻 buff（默认按 config.json 的 buffs.list 补，如德鲁伊野性印记/荆棘术）")
     args = ap.parse_args()
@@ -1387,7 +1389,9 @@ def main():
     add_seen = []
     fix_n = 0              # 当前目标“按 1 没伤害”后做姿态/位置修正的次数
     face_streak = 0        # 连续主动转身正对的次数（防止来回转圈不打怪）
-    next_heal = 0.0        # 下次允许脱战回血的时间（失败后冷却 30s）
+    next_heal = 0.0        # 下次允许脱战回血的时间（失败后冷却 5s）
+    heal_wait_t0 = 0.0     # 低血等待脱战稳定（最近一次掉血后 2s 没掉血）的起始时间
+    last_lowhp_log = 0.0   # 上次输出“低血量优先打完”日志的时间
     last_form_try = 0.0    # 上次尝试变猎豹形态的时间
     prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
     last_hurt_ts = 0.0     # 最近一次自身掉血时间
@@ -1397,7 +1401,8 @@ def main():
     fight_thp0 = None      # 首次打中目标时的目标血量
     last_drop_ts = 0.0     # 最近一次目标掉血的时间（用于判断“最近还在稳定输出”）
     if heal_hp > 0:
-        log("脱战回血开启：HP < %d%% 且脱战 → 变人形、F1 选自己、先后按 2、3 回血，回完变回猎豹" % int(heal_hp * 100), lp)
+        log("回血开启：HP < %d%% 时（启动/战斗结束/逃跑后/脱战）→ 变人形、F1 选自己、人形态按 %s 回血，回完变回猎豹" % (
+            int(heal_hp * 100), K_HUMAN_HEAL), lp)
     buffs = [] if (args.no_buff or bool(cfg.get("no_buff", False))) else buff_entries()
     buff_last = {}         # {buff 名: 上次补的时间戳}；没补过的立即到期
     next_buff = 0.0        # 补 buff 失败后的冷却时间
@@ -1446,24 +1451,21 @@ def main():
                     log("  ! 自身掉血 %.0f%% → %.0f%%（正在被攻击）" % (prev_hp * 100, hp * 100), lp)
                     last_hurt_log = now
             prev_hp = hp
-        in_combat = (now - last_hurt_ts) < 5.0
+        in_combat = (now - last_hurt_ts) < 5.0           # 最近 5s 掉过血 = 正在被攻击
+        stable = (now - last_hurt_ts) >= HEAL_STABLE_SEC  # 最近 2s 没掉血 → 可以停下来回血
+        in_fight_now = bool(in_combat or was_fighting or engaged or hit_ok)   # 当前处于战斗中
         alive = target_alive(im)
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
 
-        # 血量过低且在战斗中 → 先逃跑保命（跑完脱战了下面的回血会接手）
-        # 若目标几乎满血（>90%）：硬拼明显不划算 → 按 NumLock 保持奔跑拉开距离，脱战后再回血；
-        # 否则沿用原逃跑（Esc 转身按住 W 跑一段）
-        if hp > 0.02 and hp < 0.30 and (alive or was_fighting or in_combat):
-            thp = target_hp_frac(im) if alive else 0.0
+        # 低血量且目标几乎满血（>90%）：硬拼不划算 → 按 NumLock 保持奔跑拉开距离，脱战后回血。
+        # 其余低血量情况（目标已掉血 ≤90%）一律优先把当前目标打完 —— 战斗中只考虑“打”或“跑”，不中途分心
+        thp_low = target_hp_frac(im) if (hp > 0.02 and hp < 0.30 and alive) else 0.0
+        if hp > 0.02 and hp < 0.30 and alive and in_fight_now and thp_low > LOWHP_RUN_TARGET_HP:
             im.save(os.path.join(HERE, "shots", "farm_lowhp.png"))
-            if alive and thp > LOWHP_RUN_TARGET_HP:
-                log("血量过低 %.0f%% 且怪几乎满血（目标HP %.0f%%）→ NumLock 保持奔跑，脱战后再回血" % (
-                    hp * 100, thp * 100), lp)
-                escape_by_running(ch, lp)
-            else:
-                log("血量过低 %.0f%% → 先逃跑（保命）" % (hp * 100), lp)
-                flee(ch, lp, 8.0, "血量过低")
+            log("血量过低 %.0f%% 且怪几乎满血（目标HP %.0f%%）→ NumLock 保持奔跑，脱战后再回血" % (
+                hp * 100, thp_low * 100), lp)
+            escape_by_running(ch, lp)
             verified = None
             was_fighting = False
             need_loot = False
@@ -1481,27 +1483,42 @@ def main():
             fight_t0 = 0.0
             fight_hp0 = None
             fight_thp0 = None
+            next_heal = 0.0
             if heal_hp > 0:
                 continue
             log("血量过低且未开启回血 → 停止（保命）", lp)
             break
+        elif hp > 0.02 and hp < 0.30 and alive and in_fight_now and now - last_lowhp_log > 10.0:
+            last_lowhp_log = now
+            log("血量过低 %.0f%% 但目标 HP 已降到 %.0f%% → 优先打完当前目标，打完再回血" % (
+                hp * 100, thp_low * 100), lp)
 
-        # 脱战回血：没有活目标、不在战斗（最近 5s 没掉血）、不欠拾取，HP < 90% → 变人形，F1 选自己，先后按 2、3
-        # （开局前 5s 不掉血机制还没采样完，先不回血，免得刚启动就被打时还站着变人形读条）
-        if heal_hp > 0 and (not alive) and (not was_fighting) and (not need_loot) and (not in_combat) \
-                and (now - t0) > 5.0 and hp > 0.02 and hp < heal_hp and time.time() >= next_heal:
-            ok = heal_self(ch, lp, heal_hp)
-            if ok:
-                next_heal = 0.0
-            else:
-                next_heal = time.time() + 30.0
-                if hp < 0.30:
-                    log("回血失败且血量 %.0f%% 过低 → 停止（保命）" % (hp * 100), lp)
-                    break
-            continue
+        # 回血触发时机：启动脚本 / 战斗结束 / 逃跑过程中及脱战后 —— 只要当前没在战斗（最近 2s 没掉血）
+        # 且 HP < heal_hp，就变人形按 1 回血，回完再干别的（寻怪、拾取、buff 都让路）。
+        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and not (in_combat and alive) \
+                and time.time() >= next_heal:
+            heal_blocked = False
+            if not stable:
+                # 刚还在掉血：先停下等 2s 确认脱战；等待期间又挨打（或等超 3s）→ 不硬等，交给战斗/逃跑流程
+                if heal_wait_t0 == 0.0:
+                    heal_wait_t0 = now
+                elif last_hurt_ts > heal_wait_t0 or now - heal_wait_t0 >= 3.0:
+                    heal_wait_t0 = 0.0
+                    heal_blocked = True
+                if not heal_blocked:
+                    time.sleep(0.6)
+                    continue
+            if not heal_blocked:
+                heal_wait_t0 = 0.0
+                ok = heal_self(ch, lp, heal_hp)
+                next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
+                continue
+        else:
+            heal_wait_t0 = 0.0
 
         # 常驻 buff：没有活目标、不在战斗、不欠拾取时，到期就变人形补（德鲁伊：野性印记 6 / 荆棘术 g；其他职业预留）
         if buffs and (not alive) and (not was_fighting) and (not need_loot) and (not in_combat) \
+                and (heal_hp <= 0 or hp >= heal_hp) \
                 and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff:
             due = buff_due(buffs, buff_last, now)
             if due:
@@ -1513,12 +1530,13 @@ def main():
                     next_buff = time.time() + 30.0     # 有没补上的（按键失败/变人形失败）→ 30s 后重试
                 continue
 
-        # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；正在被攻击时不校验名字、直接反击
+        # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；
+        #    战斗中（被攻击/已经打起来）不校验名字、不管是不是任务怪，直接反击
         if alive and verified is None:
             nm = ""
-            forced = bool(in_combat)
-            if in_combat:
-                log("  ! 正在被攻击（目标框血条已确认）→ 不校验名字，先反击（不站着挨打）", lp)
+            forced = in_fight_now
+            if forced:
+                log("  ! 战斗中 → 不考虑任务目标/名字，直接反击（不站着挨打）", lp)
             elif target_names:
                 ypx = target_name_pixels(im)
                 if ypx < 25:
@@ -1573,8 +1591,8 @@ def main():
             bars0 = nv.find_enemy_bars(mn.grab())
             nb = (nearest_bar(bars0, last_bar, maxd=300) if last_bar else None) or (bars0[0] if bars0 else None)
             if nb is not None and abs(nb[0] - CENTER[0]) > DEADZONE_X:
-                if in_combat:
-                    log("  ! 正在被攻击 → 不再左右转身，直接反击（打不到时边打边按 S 后退）", lp)
+                if forced:
+                    log("  ! 战斗中 → 不再左右转身，直接反击（打不到时边打边按 S 后退）", lp)
                 else:
                     nb2 = face_bar(ch, lp, nb)
                     if nb2 is not None:
@@ -1699,6 +1717,7 @@ def main():
                             elapsed, dh * 100, fight_hp0 * 100, hp2 * 100, dt * 100,
                             fight_thp0 * 100, t_hp2 * 100), lp)
                     flee(ch, lp, 7.0, "打不过")
+                    next_heal = 0.0
                     verified = None
                     was_fighting = False
                     presses = 0
@@ -1721,6 +1740,7 @@ def main():
             if adds and check_adds(im2, adds, last_bar, add_seen, lp):
                 log("  !! 有精英怪 add → 立刻逃跑（放弃当前目标）", lp)
                 flee(ch, lp, 7.0, "精英 add")
+                next_heal = 0.0
                 verified = None
                 was_fighting = False
                 presses = 0
@@ -1819,7 +1839,7 @@ def main():
             fight_hp0 = None
             fight_thp0 = None
 
-        if need_loot:
+        if need_loot and not in_combat:
             if no_verify:
                 pts = loot_points(loot_anchor)
                 for x, y in pts:
