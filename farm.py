@@ -212,6 +212,59 @@ def map_open(im):
     return nv.map_open(im)
 
 
+def menu_open(im):
+    """游戏主菜单是否弹出：中央一列深红色按钮条（≥3 条横条）"""
+    px = im.convert("RGB").load()
+    W, H = im.size
+    rows = []
+    for y in range(430, min(660, H)):
+        n = 0
+        for x in range(540, min(680, W)):
+            r, g, b = px[x, y]
+            if r > 50 and g < 45 and b < 45 and r - g > 30:
+                n += 1
+        if n >= 85:
+            rows.append(y)
+    bands = 0
+    prev = -9
+    for y in rows:
+        if y - prev > 4:
+            bands += 1
+        prev = y
+    return bands >= 3
+
+
+def close_menu(ch, lp=None, why=""):
+    """主菜单开着就按 Esc 关掉（最多 3 次）。返回关闭后主菜单是否已关"""
+    for i in range(3):
+        ch.key("escape")
+        time.sleep(0.45)
+        if not menu_open(mn.grab()):
+            if i == 0:
+                log("  按 Esc 关闭了主菜单%s" % ("（%s）" % why if why else ""), lp)
+            else:
+                log("  主菜单延迟关闭（第 %d 次 Esc）%s" % (i + 1, "（%s）" % why if why else ""), lp)
+            return True
+    log("  ⚠ 按了 3 次 Esc 主菜单还开着%s" % ("（%s）" % why if why else ""), lp)
+    return False
+
+
+def press_escape(ch, lp=None, why=""):
+    """按 Esc 清目标。注意：没有目标时 Esc 会弹出主菜单 → 必须立刻检测并再按 Esc 关掉，
+    否则主菜单会一直挂着挡住战斗视野（以前就是这样）。"""
+    r = ch.key("escape")
+    if not r.get("ok"):
+        ch.state = None
+        ch.refresh()
+        time.sleep(0.3)
+        return r
+    time.sleep(0.35)
+    if menu_open(mn.grab()):
+        log("  Esc 清目标时弹出了主菜单%s → 再按 Esc 关闭" % ("（%s）" % why if why else ""), lp)
+        close_menu(ch, lp, why or "清目标")
+    return r
+
+
 # ---------------- NOCA 动作封装 ----------------
 
 def right_click(ch, x, y):
@@ -822,7 +875,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
     hp = hp_fraction(im)
     log("  回血结束：HP %.0f%%%s" % (
         hp * 100, ("（已回到 %d%% 以上）" % int(target * 100)) if hp >= target else ("（未到 %d%%）" % int(target * 100))), lp)
-    ch.key("escape")                      # 清掉“自己”这个目标，避免目标框误判
+    press_escape(ch, lp, "回血后清自己")  # 清掉“自己”这个目标，避免目标框误判
     time.sleep(0.25)
     f = ensure_form(ch, lp, "cat")
     if f != "cat":
@@ -833,7 +886,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
 def flee(ch, lp, seconds=7.0, why="发现精英怪"):
     """逃跑：Esc 清目标 → 转身约 180° → 按住 W 连续跑，最多 seconds 秒"""
     log("  !! %s → 清目标、转身逃跑" % why, lp)
-    ch.key("escape")
+    press_escape(ch, lp, "逃跑")
     time.sleep(0.2)
     ch.drag(164, 0, "right", CENTER_DESK[0], CENTER_DESK[1], 320)   # 约 180°
     time.sleep(0.25)
@@ -905,7 +958,7 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6):
         log("  Tab %d 次都没选到任务怪 → Esc 清目标，换个方向找" % max_tabs, lp)
     else:
         log("  Tab %d 次都没选中活着的怪 → 换个方向找" % max_tabs, lp)
-    ch.key("escape")
+    press_escape(ch, lp, "Tab 未选到任务怪")
     time.sleep(0.3)
     return False, ""
 
@@ -1194,6 +1247,11 @@ def main():
                 log("  地图还没关掉，稍后重试", lp)
                 time.sleep(0.6)
             continue
+        if menu_open(im):
+            # 兜底：任何原因（之前某次 Esc 没目标可清 / 手滑）导致主菜单挂着，都立刻关掉，战斗中不挡视野
+            log("主菜单开着 → 按 Esc 立即关闭", lp)
+            close_menu(ch, lp, "主循环发现")
+            continue
 
         hp = hp_fraction(im)
         # 自身掉血 = 正在被攻击（战斗状态）。即使没选中目标 / 看不到敌人名字板，也能知道在挨打，
@@ -1257,8 +1315,8 @@ def main():
                 ypx = target_name_pixels(im)
                 if ypx < 25:
                     # 目标框血条有红但名字行没有黄色文字：多半没真正选中目标（或目标框没画完）→ 清掉重来
-                    log("  ! 目标框名字行没有黄色文字（黄字像素=%d）→ 可能并未选中目标，Esc 清掉后重新找" % ypx, lp)
-                    ch.key("escape")
+                    log("  ! 目标框名字行没有金色文字（金像素=%d）→ 可能并未选中目标，Esc 清掉后重新找" % ypx, lp)
+                    press_escape(ch, lp, "假目标框")
                     time.sleep(0.4)
                     presses = 0
                     hit_presses = 0
@@ -1272,10 +1330,7 @@ def main():
                     nm = ocr_target_name(mn.grab(), lp)
                 if nm and not name_matches(nm, target_names):
                     log("  ✗ 当前选中目标 %r 不是任务怪（要 %s）→ Esc 清掉，继续找" % (nm, " / ".join(target_names)), lp)
-                    r = ch.key("escape")
-                    if not r.get("ok"):
-                        ch.state = None
-                        ch.refresh()
+                    r = press_escape(ch, lp, "清非任务怪")
                     time.sleep(0.35)
                     presses = 0
                     hit_presses = 0
@@ -1284,7 +1339,7 @@ def main():
                     face_streak = 0
                     continue
                 if not nm:
-                    log("  ! 目标名 OCR 两次失败（黄字像素=%d）→ 目标框确认有名字，先不校验直接打" % ypx, lp)
+                    log("  ! 目标名 OCR 两次失败（金字像素=%d）→ 目标框确认有名字，先不校验直接打" % ypx, lp)
             verified = True
             verified_name = nm
             presses = 0
@@ -1429,7 +1484,7 @@ def main():
             if hit_presses >= 1:
                 if fix_n >= 14 or presses >= 150:
                     log("  连续调整 %d 次仍打不到（目标可能不可达）→ Esc 放弃并走开" % fix_n, lp)
-                    ch.key("escape")
+                    press_escape(ch, lp, "放弃不可达目标")
                     time.sleep(0.3)
                     leave_area(ch, lp)
                     verified = None
