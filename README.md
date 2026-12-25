@@ -129,3 +129,42 @@ python -W ignore farm.py --max-seconds 1200                          # 不配目
      - 任意一批按 1 完全没伤害（`hit_presses>=1`）→ 立刻 `reengage`；`reengage` 里 last_bar 过期找不到时退回“画面里最明显的名字板”而不是原地转圈；“已正对但够不到”按名字板高度加长靠近时间（1000~2400ms）。
      - `flee` 改为按实际跑动毫秒累计（否则 7s 里只能按 2 次 W 实际跑 2.4s）。
 - 实机验证（18:38 跑 100s）：`✓ 已转身正对目标（名字板 x 485→611）` → 按 C → 两批共按 1 十次把 4252HP 的 毒性瘟疫蝙蝠 打到 0（`✓ 已进入战斗（目标HP 57%）` → `目标死亡（累计击杀 1）`）；掉血 98%→92% 被正确识别为战斗中；死后右键 12 点位拾取，但聊天框 OCR 只读到 '否' 判为未确认（自动拾取若已开可加 `--no-verify`）。
+
+
+## 2026-12-25 自然语言 / 语音控制（voicecmd + nlcmd + stt + pausectl + questrun）
+
+| 文件 | 作用 |
+|---|---|
+| `voicecmd.py` | 常驻控制台：全局热键 **Alt+C** 弹原生 Win32 输入框（ctypes 实现，不依赖 tkinter）；同时监听麦克风 → `stt` 实时把听到的文字填进编辑框（可手动修改），Enter 执行 / Esc 取消 |
+| `nlcmd.py` | 自然语言解析 + 派发（中/英）：`找npc交任务：[任务名]`、`找npc：名字`、`打怪：怪名[,怪名]`、`去 x,y`、`回血`、`停`；任务名支持错别字/同音字/繁体容错（opencc + pypinyin + difflib） |
+| `stt.py` | faster-whisper small 本地语音识别（中英自动判别）：优先 CUDA float16（借 `D:////Programs////Ollama////lib////ollama////cuda_v12` 的 cuBLAS DLL），失败回退 CPU int8；`MicListener` 自适应底噪 VAD 断句 + 说话中每 ~1s 出中间结果（GPU 热态 ~0.25-0.8s/句，1s 片段 0.11s） |
+| `pausectl.py` | 全局暂停开关 **Alt+Z**（Alt+A 与微信截图冲突故弃用）：状态文件 `logs/paused.flag`；`wait_if_paused()` 供 farm/questrun 每轮调用（暂停时停手等待，恢复继续，不计入 max_seconds）；Alt+Z 注册失败时退回 WH_KEYBOARD_LL 低级键盘钩子 |
+| `questrun.py` | 执行 `turnin`/`findnpc`/`goto`：查 pfQuest 交任务 NPC 坐标 → 开世界地图找“?”图标 → 鼠标悬停底栏 OCR 玩家坐标 → **NumLock 自动奔跑 + A/D 纠偏**逐轮修正 → 血量保护 → 关图到 NPC 旁 |
+
+### 运行
+
+```bat
+:: 常驻：Alt+C 弹窗（语音/打字，Enter 执行），Alt+Z 暂停/恢复
+python -W ignore voicecmd.py --listen
+
+:: 也可以命令行直接执行 / 只看解析
+python -W ignore voicecmd.py "找npc交任务：[杀戮的理由]"
+python -W ignore nlcmd.py --dry "找npc交任务：[杀路的理由]"
+python -W ignore questrun.py turnin 杀戮的理由 --log logs/questrun.log
+python -W ignore pausectl.py --status | --pause | --resume | --toggle
+```
+
+- 语音模型：`models/faster-whisper-small/`（483MB，已下载，不入 git）；可用环境变量 `WHISPER_DIR` / `WHISPER_DEVICE=cpu` 覆盖。
+- 弹窗：打开即监听麦克风；中间结果实时覆盖显示，断句后定稿追加；手动改过编辑框后不再自动覆盖（状态栏仍显示听到的内容）。
+- 测试：SAPI 合成 4 段中英测试音（`test_audio/`）→ STT 全对并正确解析：`找NPC交任务，杀戮的理由，`→任务 [杀戮的理由](#6022)交任务 NPC 纳萨诺斯·凋零者 (26.5,74.7)；`Go to 7758.`→(77,58)；`Stop.`→stop；`去打毒性瘟疫蝙蝠。`→farm。
+- Alt+C 弹窗显示、语音填字（--demo 模拟）、Enter 派发、Esc 取消、Alt+Z 暂停翻转（RegisterHotKey WM_HOTKEY 属线程消息，需在 GetMessage 循环处理）均已实测。
+
+### 寻路实测与注意（2026-12-25 晚）
+
+- 坐标读取：底栏“鼠标 x,y 玩家 a,b”**只有鼠标停在地图上才显示**；玩家坐标裁剪 `(606,930,724,958)`×4 → qwen3-vl OCR（热态 ~1s，首次加载模型 ~16s）。开图/悬停/等待渲染（≥1.6s）要做足，否则 OCR 会读出错误数字。
+- 转向：A/D 键盘转向实测 `d` 600ms ≈ +135°（约 4.4-5.5 ms/°）；直行 2.5s ≈ 0.5~1 地图单位（约 0.3~0.4 单位/秒）。
+- NumLock 自动奔跑实测可开（按一次持续跑、配合 A/D 边跑边转）；但**无法直接读 NumLock 状态** → 进入时按一次后隔 1s 读两次坐标确认在动，不动再按一次，仍不动退回 W 分段跑。
+- 安全：每轮读玩家头像血量，<`HP_ABORT`(0.72) 判为引到怪 → 停跑、Esc 清目标、转身跑开；OCR 读数若“超速”（位移 > 间隔×1.3+1.8 单位）当误读丢弃。
+- Esc：没目标/没开窗口时按 Esc 会弹出主菜单 → `clear_target()` 后检查主菜单特征（中央深红按钮横条 ≥3 条），开着就再按一次 Esc 关掉。
+- 实跑：角色从 (50,65) 沿方位纠偏推进到 (46,69)（目标 26.5,74.7）；途经毒性瘟疫蝙蝠/瘟疫犬区被打断，自动逃跑 + 紧急回血（HP 6%→97%）后脱险；该角色回血时 F1 被“天赋模拟器-1”插件占用会弹窗（不影响 2、3 技能回血）——后续应改用不冲突的选自己按键或在角色设置里保留 F1。
+- 未完成：走到 NPC 后的对话/交任务点击（`questrun.interact_target` 目前只关图截图），以及长距离穿越怪区的稳定寻路（可考虑沿途怪清掉/绕路点/呼出坐骑）。

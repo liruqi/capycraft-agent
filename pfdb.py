@@ -12,6 +12,7 @@
 
 坐标 (x, y) 与游戏地图底栏“玩家 x,y”同一坐标系（0~100），可直接用于地图导航。
 """
+import json
 import os
 import re
 
@@ -196,8 +197,141 @@ def find_mobs(specs):
     return out
 
 
+# ---------------- 任务名模糊查找 / NPC（start、end） ----------------
+
+def quest_names():
+    """{qid: 中文任务名}"""
+    return _quest_names()
+
+
+def _norm(s):
+    s = (s or "").strip().lower()
+    if _T2S is not None:
+        try:
+            s = _T2S.convert(s)
+        except Exception:
+            pass
+    return re.sub(r"[\s\[\]【】（）()：:，,。.、!！?？\"'“”‘’]", "", s)
+
+
+try:
+    from opencc import OpenCC as _OpenCC
+    _T2S = _OpenCC("t2s")
+except Exception:
+    _T2S = None
+
+
+def _pinyin(s):
+    try:
+        from pypinyin import lazy_pinyin
+        return " ".join(lazy_pinyin(s))
+    except Exception:
+        return s
+
+
+def match_quest_name(text, cutoff=0.72):
+    """按任务名（可带 [ ]、错别字、同音字、繁体）找任务。返回 (qid, name, score) 或 None。"""
+    import difflib
+    q = _norm(text)
+    if not q:
+        return None
+    names = _quest_names()
+    best = None
+    pq = None
+    for qid, nm in names.items():
+        n = _norm(nm)
+        if not n:
+            continue
+        if q == n:
+            score = 1.0
+        elif n in q or (len(q) >= 2 and q in n):
+            score = 0.93
+        else:
+            score = difflib.SequenceMatcher(None, q, n).ratio() * 0.9
+            if score < cutoff:
+                # 同音字容错：拼音串相似（如 “杀路的理由” ≈ “杀戮的理由”）
+                if pq is None:
+                    pq = _pinyin(q).replace(" ", "")
+                pn = _pinyin(n).replace(" ", "")
+                ps = difflib.SequenceMatcher(None, pq, pn).ratio()
+                if ps > score:
+                    score = ps * 0.92
+        if best is None or score > best[2]:
+            best = (qid, nm, score)
+    if best and best[2] >= cutoff:
+        return best
+    return None
+
+
+def _npc_refs(qid, which):
+    """任务里 start / end 段的 NPC id 列表（["end"]["U"] / ["start"]["U"]）"""
+    out = []
+    for p in _QUEST_DATA:
+        s = _read(p)
+        blk = _block(s, qid)
+        if not blk:
+            continue
+        m = re.search(r'\["%s"\]\s*=\s*\{' % which, blk)
+        if not m:
+            continue
+        seg = _block(blk, which)
+        if not seg:
+            continue
+        um = re.search(r'\["U"\]\s*=\s*\{([\d,\s]+)\}', seg)
+        if um:
+            for n in re.findall(r"\d+", um.group(1)):
+                if int(n) not in out:
+                    out.append(int(n))
+    return out
+
+
+def npc_info(uid):
+    """NPC/单位信息：{id, name, coords:[(x,y,map), ...]}"""
+    uid = int(uid)
+    coords = [(x, y, mp) for (x, y, mp, _z) in unit_coords(uid)]
+    return {"id": uid, "name": unit_name(uid), "coords": coords}
+
+
+def quest_npcs(qid):
+    """任务相关 NPC：start=接任务、end=交任务。返回 {id, name, start:[npc], end:[npc]}"""
+    return {"id": int(qid), "name": _quest_names().get(int(qid), ""),
+            "start": [npc_info(u) for u in _npc_refs(qid, "start")],
+            "end": [npc_info(u) for u in _npc_refs(qid, "end")]}
+
+
+def find_npcs(spec):
+    """按 NPC 名字模糊找（返回 [{id,name,coords}]，最多 8 个）"""
+    import difflib
+    q = _norm(spec)
+    if not q:
+        return []
+    scored = []
+    for uid, nm in _unit_names().items():
+        n = _norm(nm)
+        if not n:
+            continue
+        if q == n:
+            sc = 1.0
+        elif n in q or q in n:
+            sc = 0.93
+        else:
+            sc = difflib.SequenceMatcher(None, q, n).ratio()
+        if sc >= 0.72:
+            scored.append((sc, uid))
+    scored.sort(reverse=True)
+    return [npc_info(uid) for _sc, uid in scored[:8]]
+
+
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "quest":
+        # python pfdb.py quest 杀戮的理由
+        txt = " ".join(sys.argv[2:])
+        m = match_quest_name(txt)
+        print("match:", m)
+        if m:
+            print(json.dumps(quest_npcs(m[0]), ensure_ascii=False, indent=1))
+        sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1].isdigit():
         info = quest_info(int(sys.argv[1]))
         print(info["id"], info["name"])

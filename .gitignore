@@ -7,3 +7,5 @@ logs/
 audio_clips/
 .tmp-noca/
 .env
+models/
+test_audio/

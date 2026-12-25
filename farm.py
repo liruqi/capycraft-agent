@@ -50,6 +50,7 @@ import mapnav as mn
 import noca
 import navigate as nv
 import pfdb
+import pausectl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
@@ -738,6 +739,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=5):
     time.sleep(0.3)
     last = hp0
     for i in range(max_rounds):
+        pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
         r2 = ch.key("2")
         if not r2.get("ok"):
@@ -917,6 +919,7 @@ def travel_to(ch, tx, ty, lp, max_iters=10, walk_ms=8000, stop=2.5):
         log("  地图关不掉，本次不前往", lp)
         return "stuck"
     for it in range(max_iters):
+        pausectl.wait_if_paused(lp, log)
         im = mn.grab()
         if nv.has_enemy_bar(im):
             return "combat"
@@ -1117,6 +1120,9 @@ def main():
         log("脱战回血开启：HP < %d%% 且脱战 → 变人形、F1 选自己、先后按 2、3 回血，回完变回猎豹" % int(heal_hp * 100), lp)
 
     while time.time() - t0 < max_seconds:
+        t0 += pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
+        if time.time() - t0 >= max_seconds:
+            break
         if args.stop_ms and (time.time() - t0) * 1000 > args.stop_ms:
             log("调试时长到，退出", lp)
             break
