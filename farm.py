@@ -84,6 +84,7 @@ NAME_PROMPT = "只输出图中的中文文字（一行），不要解释，不�
 LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
 PX_PER_DEG_VIEW = 0.068            # （旧）右键拖拽转向系数：已废弃，改用 A/D 按键转向
 DEADZONE_X = 90                    # 名字板离屏幕中心超过这么多像素 → 角色没正对目标，要转身
+NO_DMG_DEADZONE = 50               # 目标不掉血时用更严格的“正对”阈值排查朝向
 MS_PER_PX_TURN = 0.7               # A/D 按键转向：名字板偏离屏幕中心 px × 0.7ms（约 0.085°/ms、屏幕约 13px/°）
 TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 时长）
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
@@ -705,11 +706,17 @@ def find_bar_by_turning(ch, lp, steps=10, step_ms=400):
     return None
 
 
+def outmatched(dh, dt):
+    """是否“确实打不过”：自己每秒掉血比例 dh 明显大于目标每秒掉血比例 dt。
+    关键：目标必须真的在持续掉血（dt≥0.3%/s）才参与判断；目标几乎不掉血（dt≈0）是朝向/距离问题，不能逃。"""
+    return dt >= 0.003 and dh >= 0.005 and dh * 1.5 >= max(dt, 0.0)
+
+
 def reengage(ch, lp, last_bar_xy):
-    """按 1 没伤害时修正姿态/位置：
-      - 名字板在视野里但偏离中心 → 转身正对（怪在角色侧面/身后）
+    """按 1 没伤害时修正姿态/位置（先排查朝向，绝不一上来就跑）：
+      - 名字板在视野里但偏离中心 → 转身正对（怪在角色侧面）
       - 名字板已在屏幕中间（已正对）→ 够不到 → 按住 W 靠近
-      - 视野里看不到名字板 → 原地小步转圈找；找到就正对；
+      - 视野里看不到名字板 → 目标多半在背后/侧后：先快速转身约 180° 再看，找到就正对；
         整圈都没有 → 先按 S 后退一点再找，最后按 W 前进找
     返回 (new_bar_xy, what)，what ∈ face/walk/turn/back/none"""
     bars = nv.find_enemy_bars(mn.grab())
@@ -717,8 +724,8 @@ def reengage(ch, lp, last_bar_xy):
     # 否则明明有名字板却当成“视野里没有”去原地转圈
     tb = (nearest_bar(bars, last_bar_xy, maxd=260) if last_bar_xy else None) or (bars[0] if bars else None)
     if tb is not None:
-        if abs(tb[0] - CENTER[0]) > DEADZONE_X:
-            nb = face_bar(ch, lp, tb)
+        if abs(tb[0] - CENTER[0]) > NO_DMG_DEADZONE:
+            nb = face_bar(ch, lp, tb, deadzone=NO_DMG_DEADZONE)
             return ((nb[0], nb[1]) if nb else None), "face"
         # 已经正对但够不到（怪太远）→ 向前走靠近；名字板越靠上（纵向离中心越远）通常越远 → 走久一点
         dy = max(0, CENTER[1] - tb[1])
@@ -732,20 +739,29 @@ def reengage(ch, lp, last_bar_xy):
         if nb is None:
             nb = tb
         return (nb[0], nb[1]), "walk"
-    nb = find_bar_by_turning(ch, lp)
+    # 看不到名字板：目标很可能在背后/侧后（正在被它打）→ 先快速转身约 180° 直面它，比慢慢扫一圈快得多
+    if _turn_hold(ch, lp, K_TURN_R, 850, "转身找目标（约 180°）"):
+        bars = _grab_bars()
+        if bars:
+            nb = bars[0]
+            if abs(nb[0] - CENTER[0]) > NO_DMG_DEADZONE:
+                nb = face_bar(ch, lp, nb, deadzone=NO_DMG_DEADZONE) or nb
+            return (nb[0], nb[1]), "turn"
+    # 半圈还没看到 → 剩下的半圈用小步补扫
+    nb = find_bar_by_turning(ch, lp, steps=6, step_ms=350)
     if nb is not None:
-        if abs(nb[0] - CENTER[0]) > DEADZONE_X:
-            nb = face_bar(ch, lp, nb) or nb
+        if abs(nb[0] - CENTER[0]) > NO_DMG_DEADZONE:
+            nb = face_bar(ch, lp, nb, deadzone=NO_DMG_DEADZONE) or nb
         return (nb[0], nb[1]), "turn"
     # 整圈都没看到 → 退后一点再找（怪可能贴脸/卡在背后视角盲区）
     r = ch.hold(K_BACKWARD, 450)
     if not r.get("ok"):
         fail_note(ch, r, lp, "后退：按 S ")
     time.sleep(0.25)
-    nb = find_bar_by_turning(ch, lp, steps=4, step_ms=400)
+    nb = find_bar_by_turning(ch, lp, steps=4, step_ms=350)
     if nb is not None:
-        if abs(nb[0] - CENTER[0]) > DEADZONE_X:
-            nb = face_bar(ch, lp, nb) or nb
+        if abs(nb[0] - CENTER[0]) > NO_DMG_DEADZONE:
+            nb = face_bar(ch, lp, nb, deadzone=NO_DMG_DEADZONE) or nb
         return (nb[0], nb[1]), "back"
     r = ch.hold(K_FORWARD, 800)
     if not r.get("ok"):
@@ -1206,7 +1222,8 @@ def main():
     verified = None        # 当前目标是否已确认：None=未确认，True=已确认（或无需校验）
     verified_name = ""
     engaged = False        # 是否已进入战斗（打中过目标 / 自身掉过血）
-    hit_presses = 0        # 连续按 1 没打出伤害的次数
+    hit_presses = 0        # 连续按 1 没对目标造成伤害的批次数（自己被怪打不算“有输出”）
+    no_dmg_batches = 0     # 同上累计值；用于“目标不掉血 → 先排查朝向/距离”
     t_hp_min = 1.0
     p_hp_min = 1.0
     approach_n = 0
@@ -1218,9 +1235,10 @@ def main():
     prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
     last_hurt_ts = 0.0     # 最近一次自身掉血时间
     last_hurt_log = 0.0
-    fight_t0 = 0.0         # 本轮战斗开始时间（用于判断“打不过”）
-    fight_hp0 = None       # 本轮战斗开始时自身血量
-    fight_thp0 = None      # 本轮战斗开始时目标血量
+    fight_t0 = 0.0         # 首次打中目标（目标掉血）的时间；“打不过”计时从真正造成伤害开始
+    fight_hp0 = None       # 首次打中目标时的自身血量
+    fight_thp0 = None      # 首次打中目标时的目标血量
+    last_drop_ts = 0.0     # 最近一次目标掉血的时间（用于判断“最近还在稳定输出”）
     if heal_hp > 0:
         log("脱战回血开启：HP < %d%% 且脱战 → 变人形、F1 选自己、先后按 2、3 回血，回完变回猎豹" % int(heal_hp * 100), lp)
 
@@ -1279,6 +1297,7 @@ def main():
             need_loot = False
             presses = 0
             hit_presses = 0
+            no_dmg_batches = 0
             engaged = False
             fix_n = 0
             face_streak = 0
@@ -1286,6 +1305,9 @@ def main():
             last_bar = None
             cur_pos = None
             empty_scans = 0
+            fight_t0 = 0.0
+            fight_hp0 = None
+            fight_thp0 = None
             if heal_hp > 0:
                 continue
             log("血量过低且未开启回血 → 停止（保命）", lp)
@@ -1351,9 +1373,10 @@ def main():
             add_seen = []
             t_hp_min = target_hp_frac(im)
             p_hp_min = hp if hp > 0.02 else 1.0
-            fight_t0 = now
-            fight_hp0 = hp if hp > 0.02 else 1.0
-            fight_thp0 = t_hp_min
+            no_dmg_batches = 0
+            fight_t0 = 0.0          # 等真正打中目标（目标掉血）后再开始计时
+            fight_hp0 = None
+            fight_thp0 = None
             if bar:
                 last_bar = (bar[0], bar[1])
             # 目标偏向屏幕一侧（在角色侧面/身后）→ 先转身正对再拉怪，否则打不出伤害
@@ -1391,14 +1414,18 @@ def main():
             tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
             if tbar is not None:
                 last_bar = (tbar[0], tbar[1])
-                if abs(tbar[0] - CENTER[0]) > DEADZONE_X and face_streak < 2:
+                if abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
                     # 怪在角色侧面/身后：名字板偏离屏幕中心 → 转身正对（否则没有伤害输出）
                     face_streak += 1
                     nb = face_bar(ch, lp, tbar)
                     if nb is not None:
                         last_bar = (nb[0], nb[1])
-                        log("  ↻ 目标不在正前方（名字板 x=%d，偏离中心 %dpx）→ 转身正对（x→%d）" % (
-                            tbar[0], tbar[0] - CENTER[0], nb[0]), lp)
+                        if no_dmg_batches > 0:
+                            log("  ↻ 目标没掉血且不在正前方（名字板 x=%d，偏离中心 %dpx）→ 判断为朝向不对 → 转身直面目标（x→%d）" % (
+                                tbar[0], tbar[0] - CENTER[0], nb[0]), lp)
+                        else:
+                            log("  ↻ 目标不在正前方（名字板 x=%d，偏离中心 %dpx）→ 转身正对（x→%d）" % (
+                                tbar[0], tbar[0] - CENTER[0], nb[0]), lp)
                     else:
                         log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
                     continue
@@ -1420,29 +1447,46 @@ def main():
             hurt = 0.02 < hp2 < p_hp_min - 0.012         # 自己掉血 = 已在战斗中
             if dropped:
                 t_hp_min = t_hp2
+                last_drop_ts = time.time()
             if hurt:
                 p_hp_min = hp2
-            if dropped or hurt:
+
+            if dropped:
                 if not engaged:
                     log("  ✓ 已进入战斗（目标HP %d%%%s）→ 原地打，不再走动" % (
                         t_hp2 * 100, ("，自身HP %d%%" % (hp2 * 100)) if hurt else ""), lp)
                 engaged = True
                 hit_presses = 0
+                no_dmg_batches = 0
                 fix_n = 0
                 face_streak = 0
                 approach_n = 0
+                if fight_t0 == 0.0:
+                    # 首次真正打中目标：从这里开始比较“自己掉血 vs 目标掉血”，
+                    # 之前转身/靠近/挨打的时间不算，避免还没碰到怪就被判“打不过”
+                    fight_t0 = time.time()
+                    fight_hp0 = hp2 if hp2 > 0.02 else (hp if hp > 0.02 else 1.0)
+                    fight_thp0 = t_hp2
             else:
+                # 关键：目标没掉血时，即使自己正在挨打，也要累计“没输出”次数 → 立刻进入朝向/距离排查
                 hit_presses += 1
+                no_dmg_batches += 1
+                if not engaged and hurt:
+                    engaged = True
+                    log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 不急着逃，先排查朝向/距离" % (
+                        t_hp2 * 100, hp2 * 100), lp)
 
-            # 打不过就跑：开打 ≥8s 后比较“自己掉血速度”和“目标掉血速度”，
-            # 自己掉血比例速度 ≥ 目标掉血比例速度的 2/3（目标还 >35% 血）→ 先倒下的会是我们（精英/等级压制）→ 逃
+            # 打不过才跑：只有在“确实持续打中目标”的前提下，比较掉血速度。
+            # 目标几乎不掉血（dt≈0）说明是朝向/距离/够不到的问题，不是打不过 → 交给下面的转身/靠近逻辑，
+            # 绝不能因为自己一直挨打就判定打不过而逃跑（用户反馈：朝向不对就一直被怪打还跑了）。
             elapsed = time.time() - fight_t0 if fight_t0 else 0.0
-            if engaged and elapsed >= 8.0 and fight_hp0 and fight_thp0 and t_hp2 > 0.35:
+            recent_dmg = last_drop_ts > 0 and (time.time() - last_drop_ts) <= 5.0
+            if fight_t0 and recent_dmg and elapsed >= 8.0 and fight_hp0 and fight_thp0 is not None and t_hp2 > 0.35:
                 dh = (fight_hp0 - hp2) / elapsed        # 自己每秒掉血比例
                 dt = (fight_thp0 - t_hp2) / elapsed     # 目标每秒掉血比例
-                if dh >= 0.005 and dh * 1.5 >= max(dt, 0.0):
-                    log("  !! 打了 %.0fs：自己掉血 %.1f%%/s（%d%%→%d%%），目标只掉 %.1f%%/s（%d%%→%d%%）"
-                        " → 打不过（精英？）→ 逃跑" % (
+                if outmatched(dh, dt):
+                    log("  !! 打了 %.0fs：自己掉血 %.1f%%/s（%d%%→%d%%），目标掉血 %.1f%%/s（%d%%→%d%%）"
+                        " → 确实打不过（精英？）→ 逃跑" % (
                             elapsed, dh * 100, fight_hp0 * 100, hp2 * 100, dt * 100,
                             fight_thp0 * 100, t_hp2 * 100), lp)
                     flee(ch, lp, 7.0, "打不过")
@@ -1450,6 +1494,7 @@ def main():
                     was_fighting = False
                     presses = 0
                     hit_presses = 0
+                    no_dmg_batches = 0
                     engaged = False
                     fix_n = 0
                     face_streak = 0
@@ -1470,6 +1515,7 @@ def main():
                 was_fighting = False
                 presses = 0
                 hit_presses = 0
+                no_dmg_batches = 0
                 engaged = False
                 fix_n = 0
                 face_streak = 0
@@ -1478,12 +1524,13 @@ def main():
                 cur_pos = None
                 fight_t0 = 0.0
                 fight_hp0 = None
+                fight_thp0 = None
                 continue
 
             # 一整批按 1 都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
             if hit_presses >= 1:
                 if fix_n >= 14 or presses >= 150:
-                    log("  连续调整 %d 次仍打不到（目标可能不可达）→ Esc 放弃并走开" % fix_n, lp)
+                    log("  连续修正 %d 次目标仍不掉血（可能不可达/卡视角）→ Esc 放弃并走开" % fix_n, lp)
                     press_escape(ch, lp, "放弃不可达目标")
                     time.sleep(0.3)
                     leave_area(ch, lp)
@@ -1491,22 +1538,37 @@ def main():
                     was_fighting = False
                     presses = 0
                     hit_presses = 0
+                    no_dmg_batches = 0
                     engaged = False
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
                     last_bar = None
+                    fight_t0 = 0.0
+                    fight_hp0 = None
+                    fight_thp0 = None
                     continue
                 fix_n += 1
+                # 先分析是不是朝向问题：看目标名字板相对屏幕中心的位置
+                tb_now = (nearest_bar(bars2, last_bar, maxd=260) if last_bar else None) or (bars2[0] if bars2 else None)
+                if tb_now is not None:
+                    dx = tb_now[0] - CENTER[0]
+                    if abs(dx) > NO_DMG_DEADZONE:
+                        log("  目标没掉血 → 名字板偏%s %dpx，判断为朝向不对 → 转身直面目标（第 %d 次修正）" % (
+                            "右" if dx > 0 else "左", abs(dx), fix_n), lp)
+                    else:
+                        log("  目标没掉血 → 名字板已居中（朝向没问题）→ 可能太远/被挡 → 靠近或调整位置（第 %d 次修正）" % fix_n, lp)
+                else:
+                    log("  目标没掉血 → 画面里看不到目标名字板（可能背对/侧对目标）→ 转身寻找并正对（第 %d 次修正）" % fix_n, lp)
                 nb, what = reengage(ch, lp, last_bar)
                 if nb:
                     last_bar = nb
-                label = {"face": "目标在侧面/身后 → 转身正对",
+                label = {"face": "朝向不对 → 已转身正对目标",
                          "walk": "已正对但够不到 → 向前靠近",
-                         "turn": "视野里没目标名字板 → 转身转圈找到并正对",
+                         "turn": "视野里没目标名字板 → 转身找到并正对",
                          "back": "跟丢目标 → 后退一点再找",
                          "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
-                log("  按 1 没伤害（太远/没正对，目标HP %d%%）→ %s（第 %d 次）" % (t_hp2 * 100, label, fix_n), lp)
+                log("  按 1 没伤害（目标HP %d%%）→ %s" % (t_hp2 * 100, label), lp)
                 hit_presses = 0
             continue
 
@@ -1522,12 +1584,16 @@ def main():
             loot_anchor = last_bar or CENTER
             presses = 0
             hit_presses = 0
+            no_dmg_batches = 0
             engaged = False
             fix_n = 0
             face_streak = 0
             verified = None
             empty_scans = 0
             cur_pos = None
+            fight_t0 = 0.0
+            fight_hp0 = None
+            fight_thp0 = None
 
         if need_loot:
             if no_verify:
@@ -1566,9 +1632,10 @@ def main():
                 approach_n = 0
                 add_seen = []
                 empty_scans = 0
-                fight_t0 = now
-                fight_hp0 = hp if hp > 0.02 else 1.0
-                fight_thp0 = target_hp_frac(im)
+                no_dmg_batches = 0
+                fight_t0 = 0.0
+                fight_hp0 = None
+                fight_thp0 = None
             else:
                 log("  没选到任务怪 → 右转走开一段再找", lp)
                 leave_area(ch, lp)
