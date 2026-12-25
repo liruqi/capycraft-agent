@@ -1,0 +1,15 @@
+# 核心（视觉识别 / 截屏 / 音频采集）
+Pillow>=10
+numpy>=1.26
+SoundCard>=0.4
+
+# 语音识别（faster-whisper + CTranslate2）
+faster-whisper>=1.0
+huggingface_hub>=0.23
+
+# 自然语言容错（可选：装了就启用同音字/繁体纠正）
+pypinyin>=0.50
+# opencc-python-reimplemented   # 需要繁简转换时取消注释
+
+# 仅测试脚本（SAPI 合成测试音）需要
+# pywin32

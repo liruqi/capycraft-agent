@@ -15,10 +15,33 @@ import urllib.request
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = r"D:\Programs\noca-controllers-windows-v0.0.1"
-TOKEN = open(os.path.join(PKG, "credentials", "service-auth-token"), encoding="utf-8").read().strip()
-CTX = ssl.create_default_context(cafile=os.path.join(PKG, "credentials", "server-cert.pem"))
-BASE = "https://localhost:8000"
+PKG = os.environ.get("NOCA_DIR", r"D:\Programs\noca-controllers-windows-v0.0.1")
+CRED = os.environ.get("NOCA_CRED_DIR", os.path.join(PKG, "credentials"))
+
+
+def _read_token():
+    p = os.environ.get("NOCA_TOKEN_FILE", os.path.join(CRED, "service-auth-token"))
+    try:
+        return open(p, encoding="utf-8").read().strip()
+    except Exception:
+        return os.environ.get("NOCA_TOKEN", "")
+
+
+def _make_ctx():
+    p = os.environ.get("NOCA_CA", os.path.join(CRED, "server-cert.pem"))
+    try:
+        return ssl.create_default_context(cafile=p)
+    except Exception:
+        # 找不到自签证书时放宽校验（仅用于本机 localhost）
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+
+TOKEN = _read_token()
+CTX = _make_ctx()
+BASE = os.environ.get("NOCA_BASE", "https://localhost:8000").rstrip("/")
 SHOTS = os.path.join(HERE, "shots")
 os.makedirs(SHOTS, exist_ok=True)
 

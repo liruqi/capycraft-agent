@@ -9,3 +9,4 @@ audio_clips/
 .env
 models/
 test_audio/
+_probe.py
