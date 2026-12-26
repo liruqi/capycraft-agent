@@ -69,7 +69,7 @@ flowchart LR
 | Ollama + `qwen3-vl:4b-instruct-q4_K_M` | 看截图做 OCR（任务名、怪物名、坐标、进度） | `curl http://127.0.0.1:11434/api/tags` |
 | Python 3.11+ | 运行脚本 | `python -V` |
 | faster-whisper small | 语音指令的本地中英识别 | `models/faster-whisper-small/model.bin` 存在 |
-| Turtle WoW 客户端 | 游戏本体（进程 `Wow.exe`，**客户区 1234×1023**） | `python -c "import noca; print(noca.game_window())"` |
+| 水豚乐园客户端 | 游戏本体（进程 `Wow.exe`，**客户区 1234×1023**） | `python -c "import noca; print(noca.game_window())"` |
 | pfQuest / pfQuest-turtle | `pfdb.py` 读取任务、目标怪、刷新坐标 | `python -W ignore pfdb.py` |
 | ShaguPlates | 姓名板样式（粉红条 + 右侧黑边 + 精英后缀） | 游戏内姓名板可见 |
 | 麦克风（可选） | `voicecmd.py` 语音听写 | 无也可手动打字 |
@@ -143,7 +143,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Sys
 
 ### 5. 准备游戏客户端与插件
 
-1. **游戏目录**：Turtle WoW（`Wow.exe`），把路径写进 `config.json` → `paths.wow_dir`（默认 `D:\Games\TurtleWoW`）。
+1. **游戏目录**：水豚乐园（`Wow.exe`），把路径写进 `config.json` → `paths.wow_dir`（默认 `D:\Games\TurtleWoW`）。
 2. **必需插件**（放入 `Interface\AddOns\`）：
    - `pfQuest` 与 `pfQuest-turtle`：`pfdb.py` 直接解析其 `db\quests*.lua`、`db\units*.lua`（任务目标、怪物刷新点、NPC 名称与坐标）。没有它们仍可用 `farm.py --mob 怪名`，但 `--quest-id`、`找npc交任务：[任务名]` 不可用。
    - `ShaguPlates`：姓名板样式（粉红血条 + 右侧纯黑 + 等级区精英后缀 `+ / R+ / R`），`farm.py` 的姓名板/精英检测按它适配。
@@ -456,7 +456,7 @@ noca-agent/
 ## 已知限制
 
 - **界面标定**：所有截图坐标、裁剪区域基于客户区 **1234×1023**（桌面偏移 `(0,6)`），换分辨率 / UI 缩放需重新标定 `farm.py` / `navigate.py` / `questrun.py` 中的常量。
-- **仅适配**：Turtle WoW + 简体中文客户端 + pfQuest / ShaguPlates 插件（英文客户端、其它服务端版本需另调）。
+- **仅适配**：水豚乐园 + 简体中文客户端 + pfQuest / ShaguPlates 插件（英文客户端、其它服务端版本需另调）。
 - **未完成**：
   - 到达 NPC 后的自动对话、点「完成任务」、选奖励（`questrun.interact_target` 目前只会关地图并截图）；
   - 长距离穿越怪物密集区的稳定寻路（目前会被打断后逃跑，可考虑沿途清怪或绕路点）。
