@@ -4,6 +4,7 @@
   找npc交任务：[杀戮的理由]     turn in quest 杀戮的理由        → 查 pfQuest 交任务 NPC 坐标 → 寻路过去交任务
   找npc：纳萨诺斯·凋零者        find npc <name>                → 查 NPC 坐标并走过去
   打怪：毒性瘟疫蝙蝠,巨型瘟疫蝙蝠  farm mob <name> [, ...]        → 启动 farm.py 自动打怪
+  打怪：[冬泉熊怪的威胁] [讨厌的蝙蝠]  farm [quest] [quest]          → 按任务名启动自动打怪（多任务并行）
   去 77,58                      goto 77 58                     → 走到地图坐标
   回血 / heal                                                   → 脱战回血（farm.heal_self 流程）
   停 / stop                                                     → 取消当前动作
@@ -43,6 +44,26 @@ def _pick_title(rest):
     return rest.strip(" ：:")
 
 
+def _farm_titles(rest):
+    """“打怪”后面的部分 → 名字列表：支持 [任务A] [任务B] 或 A, B"""
+    rest = norm(rest)
+    out = []
+    if BRACKET_RE.search(rest):
+        for m in BRACKET_RE.finditer(rest):
+            t = m.group(1).strip()
+            if t:
+                out.append(t)
+        rest = BRACKET_RE.sub(" ", rest)
+        rest = re.sub(r"(和|与|以及|还有|及|,|，|、|/|;|；)", " ", rest)
+        for x in rest.split():
+            if x:
+                out.append(x)
+        return out
+    rest = re.sub(r"^[\s,，。.、:：;；!！?？~～-]+", "", rest)
+    rest = re.sub(r"(吧|啊|呀|哦|了|好吗|谢谢|please)$", "", rest).strip(" ：:")
+    return [x for x in re.split(r"[,，、/\s]+", rest) if x]
+
+
 def parse(text):
     """自然语言 → 计划 dict：{"action": ..., ...}。无法识别时 {"action":"unknown"}"""
     raw = norm(text)
@@ -80,11 +101,10 @@ def parse(text):
         title = _pick_title(m.group(1))
         return {"action": "findnpc", "npc": title, "text": raw}
 
-    # ---- 打怪 / 刷怪 ----
+    # ---- 打怪 / 刷怪（也支持直接说任务名，如 打怪：[冬泉熊怪的威胁]）----
     m = re.search(r"(?:打怪|刷怪|杀怪|去打|去刷|farm|kill)\s*[:：]?\s*(.+)", raw, re.I)
     if m:
-        rest = _pick_title(m.group(1))
-        mobs = [x.strip() for x in re.split(r"[,，、/\s]+", rest) if x.strip()]
+        mobs = _farm_titles(m.group(1))
         if mobs:
             return {"action": "farm", "mobs": mobs, "text": raw}
 
@@ -104,6 +124,31 @@ def parse(text):
         return {"action": "goto", "x": int(m.group(1)), "y": int(m.group(2)), "text": raw}
 
     return {"action": "unknown", "text": raw}
+
+
+def _classify_farm(items):
+    """目标名字列表 → (怪 id 列表, 任务列表, 未知列表)；任务名支持 [ ] / 错别字 / 同音字"""
+    mobs, quests, unknown = [], [], []
+    for mb in items:
+        mb = str(mb).strip()
+        if not mb:
+            continue
+        if mb.isdigit():
+            mobs.append(mb)
+            continue
+        hid = pfdb.unit_id_by_name(mb)
+        if hid:
+            if str(hid) not in mobs:
+                mobs.append(str(hid))
+            continue
+        hit = pfdb.match_quest_name(mb)
+        if hit:
+            qid, qname, score = hit
+            if qid not in [q["id"] for q in quests]:
+                quests.append({"id": qid, "name": qname, "title": mb, "score": round(score, 2)})
+            continue
+        unknown.append(mb)
+    return mobs, quests, unknown
 
 
 def resolve(plan):
@@ -145,6 +190,14 @@ def resolve(plan):
         n0 = withcoord[0]
         x, y, mp = n0["coords"][0]
         plan["npc"] = {"id": n0["id"], "name": n0["name"], "x": x, "y": y, "map": mp}
+    elif act == "farm":
+        mobs, quests, unknown = _classify_farm(plan.get("mobs") or [])
+        plan["farm_mobs"] = mobs
+        plan["quests"] = quests
+        if unknown:
+            plan["error"] = "pfQuest 里没找到怪或任务：%s" % ", ".join(unknown)
+        elif not mobs and not quests:
+            plan["error"] = "没指定怪或任务"
     return plan
 
 
@@ -157,7 +210,7 @@ def describe(plan):
         return ("可用命令：\n"
                 "  找npc交任务：[任务名]   查 pfQuest 交任务 NPC 并寻路过去交任务\n"
                 "  找npc：名字             查 NPC 坐标并走过去\n"
-                "  打怪：怪名[, 怪名2]      启动自动打怪\n"
+                "  打怪：怪名[, 怪名2] / 打怪：[任务名]  启动自动打怪（可多个任务并行）\n"
                 "  去 77,58               走到地图坐标\n"
                 "  回血 / 停              脱战回血 / 取消")
     if plan.get("error"):
@@ -171,7 +224,16 @@ def describe(plan):
         n = plan["npc"]
         return "NPC %s (#%d) @ (%.1f, %.1f) 地图 %s" % (n["name"], n["id"], n["x"], n["y"], n["map"])
     if act == "farm":
-        return "自动打怪：%s" % ", ".join(plan["mobs"])
+        parts = []
+        if plan.get("quests"):
+            parts.append("任务 " + " / ".join(
+                "[%s](#%d%s)" % (q["name"], q["id"], "" if q["score"] >= 0.999 else " 容错%.2f" % q["score"])
+                for q in plan["quests"]))
+        if plan.get("farm_mobs"):
+            parts.append("怪 " + ", ".join(plan["farm_mobs"]))
+        if not parts:
+            return "自动打怪：%s" % ", ".join(plan["mobs"])
+        return "自动打怪：%s" % "，".join(parts)
     if act == "goto":
         return "走到地图坐标 (%.1f, %.1f)" % (plan["x"], plan["y"])
     if act == "heal":
@@ -197,16 +259,10 @@ def execute(plan, log_path=None):
         import subprocess
         import os
         args = [sys.executable, "-W", "ignore", os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm.py")]
-        for mb in plan["mobs"]:
-            if mb.isdigit():
-                args += ["--mob", mb]
-            else:
-                hid = pfdb.unit_id_by_name(mb)
-                if hid:
-                    args += ["--mob", str(hid)]
-                else:
-                    print("✗ pfQuest 里没找到怪：%s" % mb, flush=True)
-                    return False
+        for mb in plan.get("farm_mobs", []):
+            args += ["--mob", mb]
+        for q in plan.get("quests", []):
+            args += ["--quest", q["name"]]
         print("▶ 启动:", " ".join(args), flush=True)
         subprocess.call(args)
         return True
@@ -250,6 +306,8 @@ def _self_test():
         ("find npc 纳萨诺斯·凋零者", "findnpc", "纳萨诺斯·凋零者"),
         ("打怪：毒性瘟疫蝙蝠,巨型瘟疫蝙蝠", "farm", None),
         ("farm 毒性瘟疫蝙蝠", "farm", None),
+        ("打怪：[冬泉熊怪的威胁]", "farm", None),
+        ("打怪：[冬泉熊怪的威胁], [讨厌的蝙蝠]", "farm", None),
         ("去 77,58", "goto", None),
         ("goto 77 58", "goto", None),
         ("go to 7758", "goto", None),

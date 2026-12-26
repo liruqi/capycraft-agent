@@ -20,7 +20,7 @@
      （德鲁伊：野性印记 6、荆棘术 g：变人形 → F1 选自己 → 按键 → Esc → 变回猎豹；预留法师/术士等其他职业）
   7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
   8) 整圈都没怪：
-     - 配置了任务/目标怪（--quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
+     - 配置了任务/目标怪（--quest / --quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
        读出目标怪刷新坐标，聚成区域，选离自己最近的区域，用地图坐标 OCR 导航走过去再找；
      - 没配置 → 随机方向往前跑一段再找（周围随机选择敌对目标）
   9) 战斗中只考虑“打”或“跑”，不考虑任务目标/名字/拾取/buff/回血：
@@ -28,6 +28,8 @@
      - 其余低血量情况一律优先把当前目标打完，战斗结束/逃跑后再回血、再找下一个任务目标
 
 用法:
+  python -W ignore farm.py --quest "[冬泉熊怪的威胁]" --max-seconds 1800
+  python -W ignore farm.py --quest "[冬泉熊怪的威胁]" --quest "[讨厌的蝙蝠]"   # 多任务并行
   python -W ignore farm.py --quest-id 6042 --max-seconds 1800
   python -W ignore farm.py --mob 毒性瘟疫蝙蝠 --mob 巨型瘟疫蝙蝠 --max-seconds 1800
   python -W ignore farm.py --config farm.json --max-seconds 1800
@@ -1264,18 +1266,34 @@ def travel_to(ch, tx, ty, lp, max_iters=10, walk_ms=8000, stop=2.5):
 
 # ---------------- 配置 ----------------
 
-def resolve_targets(quest_id, mob_specs, lp):
-    """解析任务/目标怪 → (target_mobs, spawn_points)"""
+def resolve_targets(quest_specs, mob_specs, lp):
+    """解析任务（id 或名称，可多个并行）与目标怪 → (target_mobs, spawn_points, resolved_quests)"""
     target_mobs = []
-    if quest_id:
+    resolved_quests = []
+    for spec in quest_specs or []:
+        qid = None
+        qlabel = str(spec)
+        if isinstance(spec, int) or str(spec).strip().isdigit():
+            qid = int(str(spec).strip())
+        else:
+            hit = pfdb.match_quest_name(str(spec))
+            if hit:
+                qid, qname, score = hit
+                qlabel = "[%s] #%d%s" % (qname, qid, "" if score >= 0.999 else " (容错%.2f)" % score)
+            else:
+                log("pfQuest 里没找到任务：%s" % spec, lp)
+                continue
         try:
-            info = pfdb.quest_info(quest_id)
+            info = pfdb.quest_info(qid)
         except Exception as e:
-            log("读取任务 #%s 数据失败: %s" % (quest_id, str(e)[:100]), lp)
-            info = {"id": quest_id, "name": "", "mobs": []}
+            log("读取任务 #%s 数据失败: %s" % (qid, str(e)[:100]), lp)
+            info = {"id": qid, "name": "", "mobs": []}
         mobs_txt = ", ".join("%s(%d)" % (m["name"] or "?", m["id"]) for m in info["mobs"]) or "无"
-        log("任务 #%s %s：目标怪 %s" % (quest_id, info["name"] or "?", mobs_txt), lp)
-        target_mobs += info["mobs"]
+        log("任务 #%s %s：目标怪 %s" % (qid, info["name"] or "?", mobs_txt), lp)
+        resolved_quests.append(info)
+        for m in info["mobs"]:
+            if m["id"] not in [x["id"] for x in target_mobs]:
+                target_mobs.append(m)
     if mob_specs:
         found = pfdb.find_mobs(mob_specs)
         for m in found:
@@ -1291,13 +1309,15 @@ def resolve_targets(quest_id, mob_specs, lp):
         spawn_points += [(x, y) for (x, y, mp) in m["coords"] if mp == main_map]
     if main_map is not None and cnt:
         log("刷新点所在地图 id=%s（%d 个坐标）" % (main_map, len(spawn_points)), lp)
-    return target_mobs, spawn_points
+    return target_mobs, spawn_points, resolved_quests
 
 
 def main():
     global GW, PID, HWND, RECT, VIS, VX, VY, VW, VH, CENTER, CENTER_DESK
     ap = argparse.ArgumentParser()
     ap.add_argument("--quest-id", type=int, default=None, help="任务 id（从 pfQuest 数据库查目标怪与刷新点），如 6042")
+    ap.add_argument("--quest", action="append", default=[],
+                    help="任务名称或 id（支持 [ ]、错别字、同音字），可重复指定多个任务并行动手，如 --quest \"[冬泉熊怪的威胁]\"")
     ap.add_argument("--mob", action="append", default=[], help="目标怪名字或 id，可重复或用逗号分隔，如 --mob 毒性瘟疫蝙蝠")
     ap.add_argument("--config", default=None, help="JSON 配置文件（quest_id / mobs / max_seconds / walk_ms / travel_walk_ms）")
     ap.add_argument("--max-seconds", type=int, default=None, help="最多跑多久（秒），默认 1200")
@@ -1322,7 +1342,26 @@ def main():
     max_seconds = args.max_seconds if args.max_seconds is not None else int(cfg.get("max_seconds", 1200))
     walk_ms = args.walk_ms if args.walk_ms is not None else int(cfg.get("walk_ms", 3500))
     travel_walk_ms = args.travel_walk_ms if args.travel_walk_ms is not None else int(cfg.get("travel_walk_ms", 8000))
-    quest_id = args.quest_id if args.quest_id is not None else cfg.get("quest_id")
+    quest_specs = []
+    if args.quest_id is not None:
+        quest_specs.append(args.quest_id)
+    cfg_qid = cfg.get("quest_id")
+    if cfg_qid is not None:
+        for v in (cfg_qid if isinstance(cfg_qid, list) else [cfg_qid]):
+            if v not in quest_specs:
+                quest_specs.append(v)
+    for key in ("quest", "quests"):
+        cv = cfg.get(key)
+        if cv is None:
+            continue
+        for v in (cv if isinstance(cv, list) else [cv]):
+            if v not in quest_specs:
+                quest_specs.append(v)
+    for v in args.quest:
+        for t in str(v).replace("，", ",").split(","):
+            t = t.strip()
+            if t and t not in quest_specs:
+                quest_specs.append(t)
     mob_specs = []
     for v in (cfg.get("mobs") or []):
         mob_specs.append(v)
@@ -1350,7 +1389,9 @@ def main():
     ch = mn.Chain()
     ch.refresh()
 
-    target_mobs, spawn_points = resolve_targets(quest_id, mob_specs, lp)
+    target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
+    if quest_specs and not resolved_quests:
+        sys.exit("指定的任务没在 pfQuest 数据里匹配到：%s" % ", ".join(str(x) for x in quest_specs))
     clusters = cluster_points(spawn_points, 9.0) if spawn_points else []
     clusters = [c for c in clusters if c[2] >= 5] or clusters[:12]
     if clusters:

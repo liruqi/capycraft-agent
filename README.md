@@ -20,7 +20,7 @@
 - **语音 / 自然语言控制**
   - 全局热键 **Alt+C** → 弹出原生输入框，同时监听麦克风做中/英文 STT，识别文字实时填入编辑框，可手动修改，`Enter` 执行；**输入框打开期间自动暂停游戏角色控制**，并把游戏抢走的焦点拉回输入框
   - 全局热键 **Alt+Z** → 暂停 / 恢复任何正在运行的自动任务（暂停时不消耗 `max_seconds`）
-- **指令解析（`nlcmd.py`）**：`找npc交任务：[杀戮的理由]`、`找npc：名字`、`打怪：A, B`、`去 77,58`、`回血`、`停`…… 任务名支持同音字、错别字、繁体容错
+- **指令解析（`nlcmd.py`）**：`找npc交任务：[杀戮的理由]`、`找npc：名字`、`打怪：A, B`、`打怪：[任务 A] [任务 B]`、`去 77,58`、`回血`、`停`…… 任务名支持同音字、错别字、繁体容错
 - **纯像素的视觉规则**：红/蓝/黄资源条、目标框纯红血条、ShaguPlates 粉红姓名板、羊皮纸地图判定…… 模型只用来做 OCR，识别结果还要过像素门槛与格式校验，避免小模型「瞎编」
 - **音频监听（`audio.py`）**：WASAPI 回环采集游戏声音，自适应底噪事件检测（早期用于「声音密集 / 掉血 → 被偷袭」判定）
 
@@ -145,7 +145,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Sys
 
 1. **游戏目录**：水豚乐园（`Wow.exe`），把路径写进 `config.json` → `paths.wow_dir`（默认 `D:\Games\TurtleWoW`）。
 2. **必需插件**（放入 `Interface\AddOns\`）：
-   - `pfQuest` 与 `pfQuest-turtle`：`pfdb.py` 直接解析其 `db\quests*.lua`、`db\units*.lua`（任务目标、怪物刷新点、NPC 名称与坐标）。没有它们仍可用 `farm.py --mob 怪名`，但 `--quest-id`、`找npc交任务：[任务名]` 不可用。
+   - `pfQuest` 与 `pfQuest-turtle`：`pfdb.py` 直接解析其 `db\quests*.lua`、`db\units*.lua`（任务目标、怪物刷新点、NPC 名称与坐标）。没有它们仍可用 `farm.py --mob 怪名`，但 `--quest` / `--quest-id`、`找npc交任务：[任务名]` 不可用。
    - `ShaguPlates`：姓名板样式（粉红血条 + 右侧纯黑 + 等级区精英后缀 `+ / R+ / R`），`farm.py` 的姓名板/精英检测按它适配。
 3. **窗口与画面**：
    - 游戏设为**窗口化**，客户区必须为 **1234×1023**（本仓库所有截图裁剪坐标、血条/姓名板像素阈值都按它标定；桌面偏移 `(0,6)` 时全屏窗口在 1280×1024 桌面上正好是这个尺寸）。换分辨率或 UI 缩放需要重调 `farm.py` / `navigate.py` / `questrun.py` 顶部的像素常量。
@@ -305,6 +305,10 @@ python -W ignore cfg.py
 ### 自动打怪
 
 ```bat
+:: 按任务名（支持 [ ]、错别字、同音字；可多个 --quest 并行收集目标怪）
+python -W ignore farm.py --quest "[冬泉熊怪的威胁]" --max-seconds 1800
+python -W ignore farm.py --quest "[冬泉熊怪的威胁]" --quest "[讨厌的蝙蝠]" --max-seconds 1800
+
 :: 按任务 id（从 pfQuest 数据解析目标怪 + 刷新点）
 python -W ignore farm.py --quest-id 6042 --max-seconds 1800
 
@@ -322,7 +326,8 @@ python -W ignore farm.py --max-seconds 1200
 
 | 参数 | 说明 |
 |---|---|
-| `--quest-id ID` | 按任务查目标怪与刷新坐标（`pfdb.py` 读 pfQuest Lua 数据） |
+| `--quest 名称` | 按任务名查目标怪与刷新坐标（支持 `[ ]`、错别字、同音字；可重复指定多个任务并行） |
+| `--quest-id ID` | 按任务 id 查目标怪与刷新坐标（`pfdb.py` 读 pfQuest Lua 数据） |
 | `--mob 名字` | 目标怪名字或 id，可重复 / 逗号分隔 |
 | `--config FILE` | JSON 配置（优先级低于命令行） |
 | `--max-seconds N` | 最多运行时长（暂停时间不计入） |
@@ -354,6 +359,7 @@ python -W ignore voicecmd.py --listen -c "去 77,58"
 | `找npc交任务：[杀戮的理由]` / `turn in quest [xxx]` | 查 pfQuest 找交任务 NPC → 打开地图 → 寻路过去 |
 | `找npc：纳萨诺斯·凋零者` / `find npc xxx` | 查 NPC 坐标并寻路过去 |
 | `打怪：毒性瘟疫蝙蝠, 巨型瘟疫蝙蝠` / `farm xxx` | 启动自动农场 |
+| `打怪：[冬泉熊怪的威胁] [讨厌的蝙蝠]` / `farm [任务A] [任务B]` | 按任务名自动农场，多个任务并行（目标怪合并） |
 | `去 77,58` / `go to 7758` | 寻路到地图坐标 |
 | `回血` / `heal` | 立即执行回血流程 |
 | `停` / `stop` | 停止当前任务 |
