@@ -48,7 +48,7 @@ import sys
 import time
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 import cfg
 import mapnav as mn
@@ -98,6 +98,10 @@ COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 
 COMBAT_BACK_PRESSES = 2            # 边退边打时每批按 1 的次数（少按几下，让后退更频繁）
 VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
+COMBAT_LOG_REFRESH_SEC = 4.0       # 左下角战斗记录最近这么久内有刷新 → 判定仍在战斗中
+COMBAT_LOG_MIN_CHANGED = 120       # 战斗记录区域高亮文字掩码变化像素 ≥ 此值才算刷新
+COMBAT_LOG_BRIGHT = 150            # 文字掩码亮度阈值（避免半透明背景里飘过的雪花/场景动画误判）
+_COMBAT_LOG_LUT = [0] * COMBAT_LOG_BRIGHT + [255] * (256 - COMBAT_LOG_BRIGHT)
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
@@ -119,6 +123,31 @@ def log(msg, lp=None):
 def desk(x, y):
     """客户区坐标 → desktop_px"""
     return int(VX + x), int(VY + y)
+
+
+def combat_log_mask(im):
+    """左下角聊天/战斗记录区域的“高亮文字”掩码（按窗口高度自适应，避开底部动作条）。
+    战斗记录刷新时文字滚动/新增，掩码变化明显；只取亮色文字可减少半透明背景动画干扰。"""
+    try:
+        w, h = im.size
+        x0, x1 = 0, min(w, 420)
+        y0, y1 = max(0, h - 280), max(1, h - 150)
+        if x1 - x0 < 40 or y1 - y0 < 20:
+            return None
+        g = im.convert("L").crop((x0, y0, x1, y1))
+        return g.point(_COMBAT_LOG_LUT)
+    except Exception:
+        return None
+
+
+def combat_log_changed(prev, cur, min_px=COMBAT_LOG_MIN_CHANGED):
+    """对比前后两帧战斗记录文字掩码，变化像素数达到阈值 → 记录刷新了"""
+    if prev is None or cur is None or prev.size != cur.size:
+        return False
+    try:
+        return ImageChops.difference(prev, cur).histogram()[255] >= min_px
+    except Exception:
+        return False
 
 
 # ---------------- 画面检测 ----------------
@@ -1437,6 +1466,9 @@ def main():
     prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
     last_hurt_ts = 0.0     # 最近一次自身掉血时间
     last_hurt_log = 0.0
+    prev_log_mask = None   # 上一帧左下角战斗记录文字掩码（刷新=仍在战斗）
+    last_log_ts = 0.0      # 最近一次发现战斗记录刷新的时间
+    last_log_log = 0.0     # 上次输出“战斗记录刷新”日志的时间
     fight_t0 = 0.0         # 首次打中目标（目标掉血）的时间；“打不过”计时从真正造成伤害开始
     fight_hp0 = None       # 首次打中目标时的自身血量
     fight_thp0 = None      # 首次打中目标时的目标血量
@@ -1482,8 +1514,9 @@ def main():
             continue
 
         hp = hp_fraction(im)
-        # 自身掉血 = 正在被攻击（战斗状态）。即使没选中目标 / 看不到敌人名字板，也能知道在挨打，
-        # 用来：① 战斗中不回血（否则变人形读条被打断还白挨打）② 被非任务怪打 → 反击或逃跑
+        # 战斗状态判断（两个独立信号，取最近一次）：
+        # ① 自身掉血 = 正在被攻击（没选中目标/看不到名字板也能知道在挨打）
+        # ② 左下角常开的战斗记录刷新 = 还在战斗中（比“目标框/名字板/掉血”可靠得多）
         now = time.time()
         if hp > 0.02:
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.012:
@@ -1492,8 +1525,17 @@ def main():
                     log("  ! 自身掉血 %.0f%% → %.0f%%（正在被攻击）" % (prev_hp * 100, hp * 100), lp)
                     last_hurt_log = now
             prev_hp = hp
-        in_combat = (now - last_hurt_ts) < 5.0           # 最近 5s 掉过血 = 正在被攻击
-        stable = (now - last_hurt_ts) >= HEAL_STABLE_SEC  # 最近 2s 没掉血 → 可以停下来回血
+        cur_mask = combat_log_mask(im)
+        if combat_log_changed(prev_log_mask, cur_mask):
+            last_log_ts = now
+            if now - last_log_log > 6.0:
+                log("  ! 战斗记录刷新 → 仍在战斗中", lp)
+                last_log_log = now
+        if cur_mask is not None:
+            prev_log_mask = cur_mask
+        last_combat_ts = max(last_hurt_ts, last_log_ts)
+        in_combat = (now - last_combat_ts) < COMBAT_LOG_REFRESH_SEC   # 最近战斗记录有刷新/掉过血 = 正在战斗
+        stable = (now - last_combat_ts) >= HEAL_STABLE_SEC            # 最近 2s 没有战斗动静 → 可以停下来回血
         in_fight_now = bool(in_combat or was_fighting or engaged or hit_ok)   # 当前处于战斗中
         alive = target_alive(im)
         bars = nv.find_enemy_bars(im)
@@ -1536,14 +1578,14 @@ def main():
 
         # 回血触发时机：启动脚本 / 战斗结束 / 逃跑过程中及脱战后 —— 只要当前没在战斗（最近 2s 没掉血）
         # 且 HP < heal_hp，就变人形按 1 回血，回完再干别的（寻怪、拾取、buff 都让路）。
-        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and not (in_combat and alive) \
+        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
                 and time.time() >= next_heal:
             heal_blocked = False
             if not stable:
                 # 刚还在掉血：先停下等 2s 确认脱战；等待期间又挨打（或等超 3s）→ 不硬等，交给战斗/逃跑流程
                 if heal_wait_t0 == 0.0:
                     heal_wait_t0 = now
-                elif last_hurt_ts > heal_wait_t0 or now - heal_wait_t0 >= 3.0:
+                elif last_combat_ts > heal_wait_t0 or now - heal_wait_t0 >= 3.0:
                     heal_wait_t0 = 0.0
                     heal_blocked = True
                 if not heal_blocked:
@@ -1699,6 +1741,15 @@ def main():
                 continue
             time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
             im2 = mn.grab()
+            # 攻击批次前后对比战斗记录：批次期间记录刷新过 → 仍在战斗（及时更新，避免长按期间漏判）
+            m2 = combat_log_mask(im2)
+            if combat_log_changed(prev_log_mask, m2):
+                last_log_ts = time.time()
+                if time.time() - last_log_log > 6.0:
+                    log("  ! 战斗记录刷新 → 仍在战斗中", lp)
+                    last_log_log = time.time()
+            if m2 is not None:
+                prev_log_mask = m2
             if not target_alive(im2):
                 continue                    # 目标没了 → 下一轮走死亡/拾取
             hp2 = hp_fraction(im2)
@@ -1744,12 +1795,18 @@ def main():
                     log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 已进入战斗：不左右转，边打边按 S 后退让怪追到正面" % (
                         t_hp2 * 100, hp2 * 100), lp)
 
+            # 当前是否仍在战斗中（以战斗记录刷新 / 自身掉血为准；刚受伤也算）
+            in_combat_now = bool(hurt or engaged or
+                                 (time.time() - max(last_hurt_ts, last_log_ts)) < COMBAT_LOG_REFRESH_SEC)
+
+            # 战斗中只考虑“打”或“跑（低血量才能跑）”：除非满足上面的低血量逃跑条件，
+            # 否则即使判定打不过 / 精英 add / 打不到，也不逃跑、不 Esc 换目标，坚持把当前目标打完。
             # 打不过才跑：只有在“确实持续打中目标”的前提下，比较掉血速度。
             # 目标几乎不掉血（dt≈0）说明是朝向/距离/够不到的问题，不是打不过 → 交给下面的转身/靠近逻辑，
             # 绝不能因为自己一直挨打就判定打不过而逃跑（用户反馈：朝向不对就一直被怪打还跑了）。
             elapsed = time.time() - fight_t0 if fight_t0 else 0.0
             recent_dmg = last_drop_ts > 0 and (time.time() - last_drop_ts) <= 5.0
-            if fight_t0 and recent_dmg and elapsed >= 8.0 and fight_hp0 and fight_thp0 is not None and t_hp2 > 0.35:
+            if (not in_combat_now) and fight_t0 and recent_dmg and elapsed >= 8.0 and fight_hp0 and fight_thp0 is not None and t_hp2 > 0.35:
                 dh = (fight_hp0 - hp2) / elapsed        # 自己每秒掉血比例
                 dt = (fight_thp0 - t_hp2) / elapsed     # 目标每秒掉血比例
                 if outmatched(dh, dt):
@@ -1778,7 +1835,7 @@ def main():
 
             # 精英 add 检查：名字板等级带“+”= 精英（ShaguPlates），发现就直接跑
             adds = [b for b in bars2 if last_bar is None or math.hypot(b[0] - last_bar[0], b[1] - last_bar[1]) > 70]
-            if adds and check_adds(im2, adds, last_bar, add_seen, lp):
+            if (not in_combat_now) and adds and check_adds(im2, adds, last_bar, add_seen, lp):
                 log("  !! 有精英怪 add → 立刻逃跑（放弃当前目标）", lp)
                 flee(ch, lp, 7.0, "精英 add")
                 next_heal = 0.0
@@ -1802,6 +1859,14 @@ def main():
             # 一整批按 1 都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
             if hit_presses >= 1:
                 if fix_n >= 14 or presses >= 150:
+                    if in_combat_now:
+                        log("  连续修正 %d 次目标仍不掉血，但战斗记录仍在刷新 → 战斗中不逃跑/不换目标，继续打（第 %d 轮）" % (
+                            fix_n, presses), lp)
+                        fix_n = 0
+                        hit_presses = 0
+                        no_dmg_batches = 0
+                        presses = 0
+                        continue
                     log("  连续修正 %d 次目标仍不掉血（可能不可达/卡视角）→ Esc 放弃并走开" % fix_n, lp)
                     press_escape(ch, lp, "放弃不可达目标")
                     time.sleep(0.3)
@@ -1923,8 +1988,11 @@ def main():
                 fight_hp0 = None
                 fight_thp0 = None
             else:
-                log("  没选到任务怪 → 右转走开一段再找", lp)
-                leave_area(ch, lp)
+                if in_combat:
+                    log("  战斗中没选到目标 → 不逃跑/不换目标，继续等当前目标/反击", lp)
+                else:
+                    log("  没选到任务怪 → 右转走开一段再找", lp)
+                    leave_area(ch, lp)
             continue
 
         # 4) 视野里没怪：按 D 分步旋转视角找怪（约一整圈）
