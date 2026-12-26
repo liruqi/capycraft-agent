@@ -1,6 +1,6 @@
 # noca-agent
 
-> 用 **NOCA computer controller** + 本地视觉大模型 **Qwen3-VL 4B**（Ollama）驱动的《魔兽世界》（Turtle WoW）自动化助手：自动打怪农场、按地图坐标寻路交任务、**语音 / 自然语言下指令**。
+> 用 **NOCA computer controller** + 本地视觉大模型 **Qwen3-VL 4B**（Ollama）驱动的水豚乐园 https://capycraft.io/ 自动化助手：自动打怪农场、按地图坐标寻路交任务、**语音 / 自然语言下指令**。
 
 面向 Windows 的单机实验项目：所有「看画面」的判断都由本地截图 + 视觉模型 / 像素规则完成，动作通过 NOCA 的 HTTP 接口发送（键鼠注入），不读内存、不注入游戏进程。
 
