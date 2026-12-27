@@ -96,6 +96,7 @@ DEFAULTS = {
     #       enabled 是否启用
     "buffs": {
         "enabled": True,
+        "refresh_with_heal": True,  # 切人形回血时顺手把需要人形的常驻 buff 全刷一遍（不管是否到期 / 不看启动缓冲与拾取门槛），避免回血完又专门变人形补 buff
         "list": [
             {"name": "野性印记", "cls": "druid", "role": "buff_motw", "key": "", "interval_sec": 1680,
              "requires_humanoid": True, "enabled": True},

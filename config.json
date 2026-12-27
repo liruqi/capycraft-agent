@@ -73,6 +73,7 @@
 
   "buffs": {
     "enabled": true,
+    "refresh_with_heal": true,
     "list": [
       {
         "name": "野性印记",

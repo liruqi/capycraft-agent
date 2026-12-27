@@ -2304,6 +2304,29 @@ def buff_due(entries, last, now):
     return due
 
 
+def buff_care_plan(buffs, buff_last, t_buff, next_buff, out_of_combat, need_heal, window_ok, hp,
+                   refresh_all=True):
+    """脱战回血 + 常驻 buff 的合并计划：回血要和常驻 buff 在同一次人形态会话里做完（只变一次人形/变回一次猎豹）。
+      - 回血（need_heal）时：只要已脱战、buff 启用，就把所有需要人形的常驻 buff 都塞进本次会话——
+        不看是否到期、不看“启动 4s 缓冲 / 先拾取（need_loot）/ 补 buff 失败冷却（next_buff）”。
+        （之前按到期 + 窗口门槛：刚启动 4s 内回血 due 为空、或回血完 1 分钟后 buff 才到期 → 回血完变回猎豹，
+        下一轮又变人形补 buff = 来回变身；现在只要变人形回血，就顺带把常驻 buff 全刷一遍，refresh_all=False 可关）
+      - 只补 buff（不回血）时：只补到期的，仍要求 window_ok（不欠拾取 + 启动 4s 后）+ HP>0.05 + 不在 next_buff 冷却里。
+    返回 (buff_window, due, due_care, need_buff)：due=到期的 buff；due_care=本次人形态会话要顺带补的 buff；
+    need_buff=只补 buff 不回血。"""
+    buff_ready = bool(buffs) and out_of_combat and (hp > 0.05 or need_heal) \
+        and (need_heal or t_buff >= next_buff)
+    buff_window = bool(buff_ready and (not need_heal) and window_ok)
+    due = buff_due(buffs, buff_last, t_buff) if buff_ready else []
+    if need_heal and refresh_all and buffs:
+        # 切人形回血：顺手把需要人形的常驻 buff 全刷一遍（不管是否到期，避免回完血又为了补 buff 再变一次人形）
+        due_care = [b for b in buffs if b.get("requires_humanoid", True)]
+    else:
+        due_care = due if (need_heal or buff_window) else []
+    need_buff = bool(due) and buff_window
+    return buff_window, due, due_care, need_buff
+
+
 def apply_buffs(ch, lp, due):
     """脱战补常驻 buff：需要人形的走 human_self_care（和回血共用同一个人形态会话，只变一次人形/变回一次猎豹）
     → F1 选自己 → 逐个按键（中间等 GCD）→ Esc 清目标；不需要人形的 buff（预留其他职业）直接在猎豹形态按。
@@ -3204,23 +3227,26 @@ def main():
             and (last_pull_ts <= 0 or (now - last_pull_ts) >= PULL_GRACE_SEC) \
             and time.time() >= next_heal
         # 常驻 buff：脱战、不欠拾取时到期就补（目标框残留一个脱战选中的目标也不挡：F1 选自己会切走、
-        # 结束 Esc 清掉，不能让残留目标挡住 buff）；正在回血的同一次人形态里顺带把到期的 buff 一起补掉。
-        buff_window = bool(buffs) and out_of_combat and (not need_loot) \
-            and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff
-        due = buff_due(buffs, buff_last, now) if buff_window else []
-        need_buff = bool(due) and (not need_heal)
+        # 结束 Esc 清掉，不能让残留目标挡住 buff）；回血（need_heal）时把到期 buff 一起塞进同一次人形态会话
+        # （buff_care_plan：回血不受启动 4s 缓冲/拾取/失败冷却门槛限制，绝不出现“回血完变回猎豹、下一轮又变人形补 buff”）。
+        t_buff = time.time()
+        buff_window, due, due_care, need_buff = buff_care_plan(
+            buffs, buff_last, t_buff, next_buff, out_of_combat, need_heal,
+            (not need_loot) and ((now - t0) > 4.0), hp,
+            refresh_all=bool(cfg.get("buffs.refresh_with_heal", True)))
         if need_heal or need_buff:
             ok, done = human_self_care(
                 ch, lp, heal_target=(heal_hp if need_heal else None),
-                max_rounds=6, buffs=(due if (buff_window and due) else None))
+                max_rounds=6, buffs=(due_care or None))
             t_done = time.time()
-            if buff_window and due:
+            interrupted = HEAL_INTERRUPT_TS > 0 and (time.time() - HEAL_INTERRUPT_TS) < 30.0
+            if due_care:
                 for b in done:
                     buff_last[b["name"]] = t_done
-                if len(done) < len(due):
+                if len(done) < len(due_care) and (not interrupted):
                     next_buff = t_done + 30.0     # 有没补上的（按键失败/变人形失败）→ 30s 后重试
             if need_heal:
-                if HEAL_INTERRUPT_TS > 0 and time.time() - HEAL_INTERRUPT_TS < 30.0:
+                if interrupted:
                     # 回血被打断 = 正在战斗 → 立即触发快速反击（不等模型下一次读血量）
                     last_hurt_ts = max(last_hurt_ts, HEAL_INTERRUPT_TS)
                     last_log_ts = max(last_log_ts, HEAL_INTERRUPT_TS)
