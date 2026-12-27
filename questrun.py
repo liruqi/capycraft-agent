@@ -5,7 +5,8 @@
 
 寻路原理（用户思路）：
   - 打开世界地图，鼠标悬停在地图上让底栏显示“玩家 x,y”；
-  - 按 NumLock 进入自动奔跑（再按一次停止）；地图不用关，奔跑中地图上的坐标照常更新；
+  - 出发前先“W 试探前进+原地小步右转”测出当前朝向，按规划路线第一段的目标方位转向摆正，再按 NumLock 奔跑；
+  - 按 NumLock 进入自动奔跑（再按一次停止；只按一次，没动就停掉改 W 分段，避免又把它按关）；地图不用关，奔跑中地图上的坐标照常更新；
   - 每轮截图 → 局部放大底栏 → 小模型 OCR 出玩家坐标；
   - 用前后两次坐标位移算出实际朝向，与“指向目标的方位角”比较，误差 > 8° 就按住 A/D 转向（边跑边转）；
   - 出发前把地图截图裁出来画 7x8 网格（A-G / 1-8）交给视觉模型规划格子路线：避开高山/峡谷，湖泊水面可通行；
@@ -337,23 +338,72 @@ def map_state(ch, tries=4):
 
 
 def _ensure_running(ch, p0):
-    """确认进入“移动”状态。返回 "autorun"（NumLock 自动奔跑确认在动）/ "hold"（用 W 分段跑）
-    判定：按 NumLock 后隔 ~1s 连续两次 OCR 坐标不同 → 在跑。
-    """
-    for _ in range(2):
-        r = ch.key(K_AUTORUN)
-        if not r.get("ok"):
-            break
-        time.sleep(1.8)
-        a = read_pos(ch)
-        time.sleep(1.0)
-        b = read_pos(ch)
-        if a and b and a != b:
-            log("  NumLock 自动奔跑已确认（%s → %s）" % (a, b))
-            return "autorun"
-        log("  按了 NumLock 但坐标没变（%s → %s）" % (a, b))
-    log("  NumLock 自动奔跑没生效 → 改用 W 分段前进")
+    """确认进入“移动”状态。返回 "autorun"（NumLock 自动奔跑确认在动）/ "hold"（用 W 分段跑）。
+    只按一次 NumLock：没动时不重复按（否则会把刚打开的自动奔跑又关掉），改为停掉后走 W 模式。"""
+    r = ch.key(K_AUTORUN)
+    if not r.get("ok"):
+        log("  按 NumLock 失败: %s → 改用 W 分段前进" % str(r)[:80])
+        return "hold"
+    time.sleep(1.6)
+    a = read_pos(ch)
+    time.sleep(1.0)
+    b = read_pos(ch)
+    if a and b and a != b:
+        log("  NumLock 自动奔跑已确认（%s → %s）" % (a, b))
+        return "autorun"
+    log("  按了 NumLock 但坐标没变（%s → %s）→ 停掉自动奔跑，改用 W 分段前进" % (a, b))
+    ch.key(K_AUTORUN)          # 关掉刚打开的自动奔跑，避免与 W 模式混用
+    time.sleep(0.3)
     return "hold"
+
+
+TURN_PROBE_MS = int(40 * TURN_MS_PER_DEG)   # 朝向未知时每次原地右转约 40° 再试探（约 220ms）
+PROBE_FORWARD_MS = 800                       # 试探前进时长（约走 1~3 单位，坐标至少跳 1）
+PROBE_MIN_MOVE = 0.35                        # 试探位移达到这个值就认为确实在朝该方向移动
+
+
+def _probe_step(ch, x0, y0, forward_ms=PROBE_FORWARD_MS):
+    """在当前朝向按 W 走一小段并读坐标，返回 ((x,y), 位移距离)"""
+    q_hold(ch, K_FORWARD, forward_ms)
+    time.sleep(0.25)
+    p = read_pos(ch)
+    if not p:
+        return (x0, y0), 0.0
+    return p, math.hypot(p[0] - x0, p[1] - y0)
+
+
+def turn_towards(ch, heading, wanted, tag="  调整朝向："):
+    """已知当前朝向 heading、目标方位 wanted：按误差用 A/D 转到目标方向（直发按键）。返回新朝向估计。"""
+    err = ang_diff(wanted, heading)
+    if abs(err) < 9.0:
+        return heading
+    ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(err) * TURN_MS_PER_DEG)))
+    key = K_TURN_R if err > 0 else K_TURN_L
+    if q_hold(ch, key, ms):
+        log("  %s%s %dms（朝向 %.0f° → 目标方位 %.0f°，误差 %+.0f°）" % (
+            tag, "右转" if err > 0 else "左转", ms, heading, wanted, err))
+        return (heading + err) % 360.0
+    log("  转向键失败（%s）" % ("右" if err > 0 else "左"))
+    return heading
+
+
+def align_to_target(ch, x, y, wanted, max_probes=10):
+    """朝向未知时：原地小步右转 + 前进试探，用实际位移方向测出当前朝向，
+    再按规划路线的目标方位 wanted 转向。返回 (heading 或 None, 最新 (x,y))。"""
+    for i in range(max_probes):
+        p1, moved = _probe_step(ch, x, y)
+        if moved >= PROBE_MIN_MOVE:
+            heading = bearing(x, y, p1[0], p1[1])
+            log("  🧭 测出当前朝向 %.0f°（试探前进 (%d,%d)→(%d,%d) 位移 %.1f）→ 目标方位 %.0f°" % (
+                heading, x, y, p1[0], p1[1], moved, wanted))
+            heading = turn_towards(ch, heading, wanted)
+            return heading, p1
+        # 没走动：可能正面对山壁/树/栏杆 → 原地右转约 40° 再试
+        q_hold(ch, K_TURN_R, TURN_PROBE_MS)
+        time.sleep(0.2)
+        x, y = p1
+    log("  ! 试探 %d 个方向都走不动（被围住/卡死）→ 交给视觉模型绕行" % max_probes)
+    return None, (x, y)
 
 
 def _safety_escape(ch, why="引到怪"):
@@ -840,10 +890,15 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     targets = route or [(tx, ty)]
     ti = 0
 
+    # --- 先按规划路线调整朝向：探出当前朝向 → 转向第一个途经点方位，再开始奔跑 ---
+    wanted0 = bearing(x, y, targets[0][0], targets[0][1])
+    log("🎯 第一段目标 (%d,%d) 方位 %.0f° → 先校准当前朝向并调整姿态" % (
+        int(targets[0][0] + 0.5), int(targets[0][1] + 0.5), wanted0))
+    heading, (x, y) = align_to_target(ch, x, y, wanted0)
+
     mode = _ensure_running(ch, (x, y))
     prev = (x, y)
     prev_t = time.time()
-    heading = None
     zero = 0
     bad = 0
     turn_acc = 0.0
@@ -934,6 +989,22 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                     stop_autorun(ch)
                 log("✓ 到达 (%d,%d) 距目标 %.1f 单位，用时 %.0fs" % (x, y, dist, time.time() - t0))
                 return "arrived"
+            # --- 朝向未知（刚绕行/换点后没测到位移）且没走动 → 先试探转向按目标方位摆正，别朝错方向傻卡 ---
+            if heading is None and zero >= 1:
+                if mode == "autorun":
+                    stop_autorun(ch)
+                    time.sleep(0.2)
+                log("  🧭 朝向未知且没位移 → 先试探转身测朝向，再朝目标方位 %.0f° 调整" % wanted)
+                h, (x2, y2) = align_to_target(ch, x, y, wanted)
+                if h is not None:
+                    heading = h
+                    x, y = x2, y2
+                    prev, prev_t = (x, y), time.time()
+                zero = 0
+                if mode == "autorun":
+                    ch.key(K_AUTORUN)
+                    time.sleep(1.2)
+                continue
             # --- 卡住（连续没位移）→ 关地图截图，问视觉模型往哪边绕 ---
             if zero >= 2:
                 if mode == "autorun" and stuck_times >= 2:
