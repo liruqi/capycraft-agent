@@ -12,10 +12,11 @@
        红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错），所以统一 OCR 解析文字内容：
        只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标（已进入战斗/刚进战斗 3s 内例外：不自动往前走）
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
-       ② 还没击中过目标且后退未满 3 步 → 同时按当前循环技能（4 或 2）+ 按 S 后退（最多 3 步）；
-       ③ 击中过目标立即停退原地打；战斗中每 40s 补一次精灵火（c）
+       ② 最近在挨打且怪物还没掉血 → 同时按当前循环技能（4 或 2）+ 按 S 后退（直到怪物掉血为止，不限步数）；
+       ③ 怪物一掉血（mob_losing_hp）立即停退原地打；战斗中每 40s 补一次精灵火（c）
      - 发现自己掉血（界面后台线程看到 HP 下降 / OCR 看到“受到伤害”）→ 不等本轮模型结果、不等死亡确认/拾取：
-       立刻进入快速反击：Tab 选最近的怪（直发，1.2s 重试）→ 44442 循环 + 同时按 S 后退（最多 3 步，不先补精灵火）；
+       立刻进入快速反击：Tab 选最近的怪（直发，1.2s 重试）→ 44442 循环 + 同时按 S 后退
+       （被打就反击+后退，直到怪物掉血为止，不先补精灵火；不再限“最多 3 步”）；
        拾取/死亡确认等同步流程看到正在掉血立即中断
      - 还没进战斗时：拉怪/开打前必须先变猎豹（人形按 1 是治疗法术，伤害只剩普通攻击）；变不了猫（法力不足）
        就等回蓝；名字板偏离中心 → 转身正对；战斗记录报“离得太远/超出范围”→ 立刻按住 W 主动走向目标
@@ -136,8 +137,7 @@ NO_DMG_DEADZONE = 50               # 目标不掉血时用更严格的“正对�
 MS_PER_PX_TURN = 0.7               # A/D 按键转向：名字板偏离屏幕中心 px × 0.7ms（约 0.085°/ms、屏幕约 13px/°）
 TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 时长）
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
-COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 S 后退的时长（怪会追到角色正面）
-COMBAT_BACK_MAX = 3                # 一场战斗最多后退 3 步（还没打中时才退；击中过目标就停）
+COMBAT_BACK_MS = 550               # 被打后边反击边按 S 后退的时长（怪会追到正面/退过怪身位）
 COMBAT_FORM_PRESSES = 3            # 战斗中从人形/熊直接变猎豹反击时，变身键后立即连按 1 的次数（跨过 GCD 保证至少命中一下）
 # GCD 按技能条公共冷却配置：猎豹形态技能 GCD 1.0s；比 GCD 多等 50~100ms 再按下一发，避免按在冷却里按空。
 # 可在 config.json 的 combat.attack_gcd_ms / combat.gcd_margin_ms 调整（人形/法系技能 GCD 为 1500ms）。
@@ -163,6 +163,13 @@ LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → Nu
 COMBAT_LOG_REFRESH_SEC = 2.0       # 脱战判定主看“是否还在持续掉血”：最近 2s 内自身掉过血 → 仍在战斗中
 COMBAT_HIT_SEC = 2.0               # 最近 2s 内自己打中过目标 → 仍在战斗中
 COMBAT_IDLE_RESET_SEC = 4.0        # 这么久没有任何新的掉血/命中/伤害文字 → 清掉“曾进入战斗/曾击中”粘滞标记（避免卡死在按 1/后退）
+COMBAT_HURT_RECENT_SEC = 3.0       # 最近这么多秒内自己掉过血 → 正在挨打（边反击边按 S 后退）
+COMBAT_BACK_HOLD_SEC = max(0.5, min(5.0, float(cfg.get("combat.back_hold_sec", 4.0))))
+                                   # 目标刚掉血的这段时间内视为“已经打到怪了”→ 停止按 S 后退；
+                                   # 之后若还一直挨打且怪又没掉血 → 继续退（被打就反击+后退，直到怪物掉血为止，不限步数）
+COMBAT_BACK_LATCH_SEC = max(COMBAT_HURT_RECENT_SEC, COMBAT_RECENT_SEC)
+                                   # 被打一次后这么多秒内都算“还在挨打”→ 继续边反击边按 S 后退（直到怪物掉血为止）；
+                                   # 用 10s 而不是 3s：掉血/战斗记录信号间隔就有 4~8s，3s 窗口会退两步就断掉
 APPROACH_STEP_MS = 1200            # 游戏提示“离得太远”时每次主动按住 W 走向目标的时长
 CLOG_CROP_RIGHT = 470              # 战斗记录文字区（左下角）：右边到 x=470
 CLOG_CROP_TOP = 265                # 距窗口底边 265px
@@ -215,8 +222,9 @@ _CLOG_STARTED = False
 _CLOG_THREAD = None
 _CLOG_LOG = None
 
-_CLOG_TOO_FAR_PAT = re.compile(r"太远|超出.{0,4}范围|不在视野|够不着|无法攻击|超出距离|攻击距离")
-_CLOG_FACING_PAT = re.compile(r"面对目标|背对目标|朝向不对|不在你的?前方")
+_CLOG_TOO_FAR_PAT = re.compile(r"太远|超出.{0,4}范围|够不着|无法攻击|超出距离|攻击距离")
+# 注意：“目标不在你的视野内”是怪在角色侧后/背后的朝向报错（要转身/调整朝向），不是“离得太远”，归 facing
+_CLOG_FACING_PAT = re.compile(r"面对目标|背对目标|朝向不对|不在你的?前方|不在.{0,4}视野")
 _CLOG_MISS_PAT = re.compile(r"闪躲|躲闪|躲开|招架|格挡|未命中|没有击中|抵抗")
 _CLOG_AURA_PAT = re.compile(r"受到.{0,12}效果的影响")
 _CLOG_HURT_PAT = re.compile(r"(击中|攻击|打击|重击|碾压|命中)你|对你造成|你受到|你承受|你被.{0,8}(击中|攻击|打击|伤害)")
@@ -234,10 +242,10 @@ def classify_log_line(s):
     t = _clog_normalize(s)
     if not t:
         return "noise"
-    if _CLOG_TOO_FAR_PAT.search(t):
-        return "too_far"
     if _CLOG_FACING_PAT.search(t):
         return "facing"
+    if _CLOG_TOO_FAR_PAT.search(t):
+        return "too_far"
     if _CLOG_MISS_PAT.search(t):
         return "noise"      # “发起了攻击。你闪躲开了/没有击中你”：没打到，不算受到伤害
     if _CLOG_AURA_PAT.search(t):
@@ -1595,6 +1603,31 @@ def recently_in_combat(now, combat_lock, last_hurt_ts):
     return bool(combat_lock) or (last_hurt_ts > 0.0 and (now - last_hurt_ts) < COMBAT_RECENT_SEC)
 
 
+def mob_losing_hp(now, last_drop_ts, hold=None):
+    """怪物最近是否掉过血（自己确实打到目标了）：目标 HP 下降 / 战斗记录“你击中X造成伤害”都会刷新 last_drop_ts。
+    掉血后 COMBAT_BACK_HOLD_SEC 内算“已经打到怪” → 停止按 S 后退（被打就反击+后退，直到怪物掉血为止）。"""
+    hold = COMBAT_BACK_HOLD_SEC if hold is None else hold
+    return last_drop_ts > 0.0 and (now - last_drop_ts) < hold
+
+
+def back_until_hit(now, last_hurt_ts, last_drop_ts, last_too_far_ts=None, hurt_window=None):
+    """被打之后这一轮要不要边反击边按 S 后退（直到怪物掉血为止，不再限“最多 3 步”）：
+      - 最近 hurt_window(COMBAT_BACK_LATCH_SEC=10s) 没挨过打 → 不退（怪不打我们了/脱战了，别越退越远）；
+        用 10s 而不是 3s：掉血/战斗记录信号间隔就有 4~8s（血条每掉 1% 才报一次），3s 窗口会退一两步就断掉；
+      - 怪物刚掉过血（mob_losing_hp）→ 已经打到怪了 → 停止后退，原地按技能打；
+      - 游戏刚报“离得太远” → 不退（说明怪在远处够不着，越退越远）。
+    之前用 `not hit_ok` / `back_steps < 3`：一场长时间打不中（被恐惧/怪在背后）的战斗退 3 步后就再也不退，
+    而且 hit_ok 一旦置 True 只要还挨打就不会被清 → 被怪一直从背后打也不按 S。"""
+    hurt_window = COMBAT_BACK_LATCH_SEC if hurt_window is None else hurt_window
+    if last_hurt_ts <= 0.0 or (now - last_hurt_ts) >= hurt_window:
+        return False
+    if mob_losing_hp(now, last_drop_ts):
+        return False
+    if last_too_far_ts and last_too_far_ts > 0.0 and (now - last_too_far_ts) <= 2.0:
+        return False
+    return True
+
+
 def reengage(ch, lp, last_bar_xy, no_walk=False):
     """按 1 没伤害时修正姿态/位置（先排查朝向，绝不一上来就跑）：
       - 名字板在视野里但偏离中心 → 转身正对（怪在角色侧面）
@@ -2491,7 +2524,7 @@ def main():
     hit_ok = False         # 当前目标是否已成功击中过（目标掉过血）；击中后战斗中停止后退，避免引更多怪
     hit_presses = 0        # 连续按 1 没对目标造成伤害的批次数（自己被怪打不算“有输出”）
     no_dmg_batches = 0     # 同上累计值；用于“目标不掉血 → 先排查朝向/距离”
-    back_steps = 0         # 本场战斗已经边打边按 S 后退的步数（最多 COMBAT_BACK_MAX=3 步）
+    back_steps = 0         # 本轮“被打后边反击边按 S 后退”已退步数（仅日志计数；怪掉血即清零，不再设上限）
     last_tab_ts = 0.0      # 战斗中快速 Tab 选最近目标的时间（短时间避免重复 Tab）
     last_attack_ts = 0.0   # 最近一次按 1 的时间：按 GCD+余量节流，避免连续两次落在同一 GCD 里按空
     last_fast_log = 0.0    # 上次输出“检测到战斗状态 → 立即反击”日志的时间
@@ -2513,6 +2546,7 @@ def main():
     last_log_ts = 0.0      # 最近一次从战斗记录文字解析出“造成伤害”类文字（怪物击中你/你击中怪物）的时间
     last_log_log = 0.0     # 上次输出“战斗记录文字”日志的时间
     last_too_far_ts = 0.0  # 最近一次战斗记录出现“离得太远/超出范围”报错的时间（→ 按住 W 走向目标）
+    last_too_far_ev_ts = 0.0  # 最近一次真的收到“离得太远”报错的时间（处理后会清 last_too_far_ts，这份不清：用于压制按 S 后退）
     last_facing_ts = 0.0   # 最近一次战斗记录出现“必须面对目标”报错的时间（→ 转身正对）
     last_approach_ts = 0.0 # 上次执行“走向目标/转身面对”的时间（限频，避免连续动作）
     approach_streak = 0    # 连续“离得太远→主动走向目标”的次数（多次仍太远 → 可能被地形挡住，暂停自动靠近）
@@ -2602,11 +2636,13 @@ def main():
                 last_our_hit_ts = max(last_our_hit_ts, now)
                 last_log_ts = max(last_log_ts, now)
                 last_drop_ts = max(last_drop_ts, now)
+                back_steps = 0              # 打到怪了（怪物已掉血）→ 停止按 S 后退，步数清零（下次再挨打不掉血重新数）
                 if (not was_hit) or (now - last_log_log > 10.0):
                     last_log_log = now
                     log("  ✓ 战斗记录：你击中目标（%s）→ 已在输出" % ln[:36], lp)
             elif kind == "too_far":
                 last_too_far_ts = now
+                last_too_far_ev_ts = now
                 if now - last_log_log > 6.0:
                     last_log_log = now
                     log("  ! 战斗记录：离得太远（%s）→ 主动走向目标" % ln[:36], lp)
@@ -2614,7 +2650,7 @@ def main():
                 last_facing_ts = now
                 if now - last_log_log > 6.0:
                     last_log_log = now
-                    log("  ! 战斗记录：需要面对目标（%s）→ 转身正对" % ln[:36], lp)
+                    log("  ! 战斗记录：需要面对目标（%s）→ 战斗中靠按 S 后退/脱战转身正对" % ln[:36], lp)
 
         # 后台线程（界面模型看到 HP 下降 / OCR 线程识别到“受到伤害”文字）已经记下挨打时间 → 主循环不等本轮模型结果，
         # 立刻按战斗处理（马上 44442 循环 + S 后退，别等）。
@@ -2649,6 +2685,7 @@ def main():
                 engaged = True
                 last_our_hit_ts = now
                 last_drop_ts = now
+                back_steps = 0              # 打到怪了（目标掉血）→ 停止按 S 后退，步数清零
                 no_dmg_batches = 0
                 fix_n = 0
                 t_hp_min = t_hp_ui
@@ -2669,11 +2706,17 @@ def main():
         # 脱战是否稳定：只看自身最近是否还在持续掉血（2s 内没再掉血 = 脱战/安全），不看血量满没满
         stable = (last_hurt_ts <= 0.0) or (now - last_hurt_ts >= HEAL_STABLE_SEC)
         in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
-        hurt_recent = (last_hurt_ts > 0.0) and (now - last_hurt_ts < 3.0)   # 最近 3s 真的在挨打（才需要边打边退）
+        hurt_recent = (last_hurt_ts > 0.0) and (now - last_hurt_ts < COMBAT_HURT_RECENT_SEC)   # 最近 3s 真的在挨打（才需要边打边退）
+        # 怪物刚掉过血（已经打到怪了）→ 停止按 S 后退，后退计数清零（下次再被打不掉血时重新从第 1 步数）
+        if mob_losing_hp(now, last_drop_ts):
+            back_steps = 0
         # 已进入战斗（自己掉血 / 打中目标 / 已命中过）→ 之后严禁任何转向动作（转身正对/转身找目标/转圈）：
         # 朝向一律靠按 S 后退调整（已在边按 1 边退）。只选到目标 / 按 C 拉怪 / 怪还在远处走过来时不算战斗，
         # 此时允许转身正对并按住 W 接近目标（否则会一直原地“太远”甚至按 S 越退越远）。
         combat_lock = bool(in_fight_now)
+        # 最近 COMBAT_RECENT_SEC(10s) 挨过打也算“战斗中”：挨打信号（界面血量/战斗记录）间隔 4~8s，
+        # 2s/4s 战斗窗口会一闪一闪的；不稳定的 combat_lock 会让“不转向/不往前走/边打边退”在空档里断掉
+        in_fight_recent = recently_in_combat(now, combat_lock, last_hurt_ts)
         if in_fight_now and not was_in_fight:
             combat_enter_ts = now       # 刚进入战斗：之后 COMBAT_NO_FORWARD_SEC 内绝不往前走
         was_in_fight = in_fight_now
@@ -2713,23 +2756,28 @@ def main():
                     time.sleep(0.15)
                     continue
 
-        # 游戏报错“必须面对目标”：目标在侧面/背后 → 转身正对（有名字板用名字板；没有就原地转约 180°）。
+        # 游戏报错“必须面对目标/目标不在你的视野内”：目标在侧面/背后 → 转身正对（有名字板用名字板；没有就原地转约 180°）。
+        # 已进入战斗/正在挨打（combat_lock）时不自动转身：战斗中全程不转向，缺朝向靠“边按技能边按 S 后退”调整
+        # （不在这里 continue 掉，否则被怪从背后打时既不反击也不后退）
         if alive and last_facing_ts > 0.0 and (now - last_facing_ts) < 3.0 \
                 and (now - last_approach_ts) > 0.8:
             last_facing_ts = 0.0
             last_approach_ts = now
-            nb_f = (nearest_bar(bars, last_bar) if last_bar else None) or (bars[0] if bars else None)
-            if nb_f is not None:
-                nb2 = face_bar(ch, lp, nb_f)
-                if nb2 is not None:
-                    last_bar = (nb2[0], nb2[1])
-                log("  ! 需要面对目标 → 转身正对（名字板 x %d → %s）" % (
-                    nb_f[0], ("%d" % nb2[0]) if nb2 is not None else "?"), lp)
+            if recently_in_combat(now, combat_lock, last_hurt_ts):
+                log("  ! 需要面对目标（怪在侧面/背后）→ 战斗中不转身，靠反击+按 S 后退调整朝向", lp)
             else:
-                _turn_hold(ch, lp, K_TURN_R, 850, "转身面对目标")
-                log("  ! 需要面对目标（画面里没名字板）→ 原地转身约 180°", lp)
-            time.sleep(0.15)
-            continue
+                nb_f = (nearest_bar(bars, last_bar) if last_bar else None) or (bars[0] if bars else None)
+                if nb_f is not None:
+                    nb2 = face_bar(ch, lp, nb_f)
+                    if nb2 is not None:
+                        last_bar = (nb2[0], nb2[1])
+                    log("  ! 需要面对目标 → 转身正对（名字板 x %d → %s）" % (
+                        nb_f[0], ("%d" % nb2[0]) if nb2 is not None else "?"), lp)
+                else:
+                    _turn_hold(ch, lp, K_TURN_R, 850, "转身面对目标")
+                    log("  ! 需要面对目标（画面里没名字板）→ 原地转身约 180°", lp)
+                time.sleep(0.15)
+                continue
 
         # 低血量且目标几乎满血（>90%）：硬拼不划算 → 按 NumLock 保持奔跑拉开距离，脱战后回血。
         # 其余低血量情况（目标已掉血 ≤90%）一律优先把当前目标打完 —— 战斗中只考虑“打”或“跑”，不中途分心
@@ -2772,7 +2820,7 @@ def main():
 
         # ============ 战斗状态：立刻做三个动作（绝不等待模型/截图反馈） ============
         #   ① 人形/熊 → 按形态键变猎豹（已是猎豹则跳过）
-        #   ② 还没击中过目标，且后退未满 3 步 → 按 S 后退一步（怪会追到正面）
+        #   ② 最近在挨打且怪物还没掉血 → 按 S 后退一步（直到怪物掉血为止，不限步数；怪一掉血就停退原地打）
         #   ③ 紧接着连按 1 攻击（按 GCD+80ms 的间隔，不按空）
         # 脱战确认前（任何战斗信号存在）绝不变回人形、绝不进入回血。
         # 快反只用于“刚确认到真实战斗信号（掉血/伤害文字）且还没击中过目标”的瞬间反打：
@@ -2797,7 +2845,7 @@ def main():
         if fast_fight:
             if now - last_fast_log > 15.0:
                 last_fast_log = now
-                log("  ! 检测到战斗状态 → 立即变猎豹 + 精灵火/技能循环反击（%s；最近在挨打才按 S 后退，最多 %d 步，不等模型）" % (COMBO_DESC, COMBAT_BACK_MAX), lp)
+                log("  ! 检测到战斗状态 → 立即变猎豹 + 精灵火/技能循环反击（%s；被打就按 S 后退，直到怪物掉血为止，不等模型）" % COMBO_DESC, lp)
             if alive:
                 was_fighting = True     # 有活目标才记“在打”（死亡确认/拾取用）；engaged 只由真实战斗信号设置
             transformed = False
@@ -2858,27 +2906,29 @@ def main():
                 time.sleep(min(wait_g, 2.0))
             # 起手/每 40s 补精灵火（c）：本轮按 c 占法术 GCD，下轮再按 4/2
             # 正在掉血/挨打时先不补精灵火（c 占 1.5s 法术 GCD）→ 马上 44442 循环 + 按 S 后退反击
-            if (not hurt_recent) and faerie_maybe(ch, lp):
+            # （刚在 wait_g 里睡过，用最新的挨打时间再确认一次，避免睡醒后补 c 占掉 GCD 不后退）
+            hurt_now = being_hurt(COMBAT_HURT_RECENT_SEC) or (last_hurt_ts > 0.0 and (time.time() - last_hurt_ts) < COMBAT_HURT_RECENT_SEC)
+            if (not hurt_now) and faerie_maybe(ch, lp):
                 if not hit_ok:
                     last_pull_ts = time.time()   # 刚按 c 拉到/开怪：PULL_HOLD_SEC 内不往前走，原地等怪过来
                 last_attack_ts = time.time()
                 time.sleep(0.05)
                 continue
             atk_key = combo_next_key()
-            # 正在挨打（自己掉血）就边按 4/2 边按 S 后退，最多 COMBAT_BACK_MAX 步（即使已经打中过目标也一样，先退着打）
-            do_back = back_steps < COMBAT_BACK_MAX and hurt_recent \
-                and (now - last_too_far_ts) > 2.0
+            # 正在挨打（最近 3s 自己掉过血）就边按 4/2 边按 S 后退，**直到怪物掉血为止**（不限 3 步）：
+            # 目标一掉血（mob_losing_hp）立刻停止后退；之后若又一直挨打且怪不掉血 → 继续边打边退
+            do_back = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts)
             presses += 1
             last_attack_ts = time.time()
-            # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（未命中且未满 3 步时）同时按住 S 后退
+            # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（挨打且怪还没掉血时）同时按住 S 后退
             if fast_ready(lp, wait=5) and fast_attack_step(
                     atk_key, 1, ATTACK_INTERVAL,
                     K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0, lp=lp):
                 combo_advance()
                 if do_back:
                     back_steps += 1
-                    log("  ! 战斗中 → 边按 %s 边按 S 后退（第 %d/%d 步，不等模型）" % (
-                        atk_key, back_steps, COMBAT_BACK_MAX), lp)
+                    log("  ! 战斗中 → 边按 %s 边按 S 后退（第 %d 步，直到目标掉血才停，不等模型）" % (
+                        atk_key, back_steps), lp)
                 time.sleep(0.03)
                 continue
             # 兜底：直接按键不可用（窗口不在前台/按键映射未知）→ 走 NOCA
@@ -2886,8 +2936,7 @@ def main():
                 r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                 if r.get("ok"):
                     back_steps += 1
-                    log("  ! 战斗中 → 边打边退（按 S 第 %d/%d 步，不等模型）" % (
-                        back_steps, COMBAT_BACK_MAX), lp)
+                    log("  ! 战斗中 → 边打边退（按 S 第 %d 步，直到目标掉血才停，不等模型）" % back_steps, lp)
                 else:
                     fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.1)
@@ -2936,7 +2985,7 @@ def main():
         just_formed = False         # 本轮刚按过变猎豹键：紧接着直接按 1（不后退、不重复按形态键）
         if alive and verified is None:
             nm = ""
-            forced = combat_lock   # 已进入战斗（含刚 Tab 到的怪）→ 不校验名字、不 Esc 换目标，直接打
+            forced = in_fight_recent   # 已进入战斗/最近挨过打（含刚 Tab 到的怪）→ 不校验名字、不 Esc 换目标，直接打
             if forced:
                 log("  ! 战斗中 → 不考虑任务目标/名字，直接反击（不站着挨打）", lp)
             elif target_names:
@@ -3049,7 +3098,7 @@ def main():
         #    一旦成功击中过目标 → 停止后退，原地打（避免后退引更多怪）；发现精英 add 直接跑
         if alive:
             ensured_cat = False
-            if (not in_fight_now) and (not combat_lock) and (not fresh_pull):
+            if (not in_fight_now) and (not in_fight_recent) and (not fresh_pull):
                 # 还没真正开打（刚 Tab 选到/拉怪后怪还没到、没打中也没挨打）：先确保是猎豹形态再按 1
                 if not ensure_cat_ready(ch, lp):
                     if time.time() - last_cat_wait_log > 8.0:
@@ -3090,7 +3139,7 @@ def main():
             in_fight = in_combat or engaged or hit_ok
             if (not fresh_pull) and tbar is not None:
                 last_bar = (tbar[0], tbar[1])
-                if (not in_fight) and (not combat_lock) and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
+                if (not in_fight) and (not in_fight_recent) and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
                     # 未进战斗时：怪在角色侧面/身后，名字板偏离屏幕中心 → 转身正对（否则拉怪/近身后打不出伤害）
                     face_streak += 1
                     nb = face_bar(ch, lp, tbar)
@@ -3105,15 +3154,14 @@ def main():
                     else:
                         log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
                     continue
-            # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
-            # 最多退 COMBAT_BACK_MAX 步；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
-            backpedal = combat_lock and (not hit_ok) and (back_steps < COMBAT_BACK_MAX) \
-                and (not fresh_pull) and (not pull_grace) and (not just_formed) \
-                and hurt_recent and (now - last_too_far_ts) > 2.0   # 刚拉怪/刚变身/没在挨打（太远）时只按 1，不后退
+            # 战斗中、怪还没掉血 → 不左右转：被挨打时边按技能边按 S 后退（直到怪物掉血为止，不限步数）；
+            # 怪一掉血立刻停止后退原地打；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
+            backpedal = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts) \
+                and (not fresh_pull) and (not pull_grace) and (not just_formed)
             if backpedal:
                 if fast_ready(lp, wait=0) and fast_tap(K_BACKWARD, 1, 0, COMBAT_BACK_MS):
                     back_steps += 1
-                    log("  ! 战斗中 → 按 S 后退调整朝向（第 %d/%d 步）" % (back_steps, COMBAT_BACK_MAX), lp)
+                    log("  ! 战斗中 → 按 S 后退调整朝向（第 %d 步，直到目标掉血才停）" % back_steps, lp)
                 else:
                     r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                     if r.get("ok"):
@@ -3265,7 +3313,7 @@ def main():
             # 一整批按技能都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
             if hit_presses >= 2:
                 if fix_n >= 14 or presses >= 450:
-                    if combat_lock:
+                    if in_fight_recent:
                         log("  连续修正 %d 次目标仍不掉血，但已进入战斗 → 不逃跑/不转向/不换目标，继续按技能打（第 %d 轮）" % (
                             fix_n, presses), lp)
                         fix_n = 0
@@ -3351,13 +3399,12 @@ def main():
                             far_why, hp2 * 100, fix_n), lp)
                         combat_heal_self(ch, lp, heal_hp)
                         continue
-                    # 已进入战斗（在打/被攻击/最近 10s 内挨过打/已拉怪）：绝不往前走、不转身、不转圈；还没打中过目标 →
-                    # 继续边按技能边按 S 后退，靠后退调整朝向（怪会追到正面），退满 COMBAT_BACK_MAX 步后原地按技能等判定
+                    # 已进入战斗（在打/被攻击/最近 10s 内挨过打/已拉怪）：绝不往前走、不转身、不转圈；怪还没掉血 →
+                    # 继续边按技能边按 S 后退（直到怪物掉血为止，不限步数）
                     log("  按 %s 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈、不往前走%s：%s（第 %d 次）" % (
                         atk_key, t_hp2 * 100, hp2 * 100,
                         "（怪离得远但 HP 不低/刚回过血）" if far_mob else "",
-                        ("继续边按技能边按 S 后退（已退 %d/%d 步）" % (back_steps, COMBAT_BACK_MAX))
-                        if back_steps < COMBAT_BACK_MAX else ("后退已满 %d 步，原地继续按技能不转身" % back_steps),
+                        ("继续边按技能边按 S 后退（已退 %d 步，直到目标掉血才停）" % back_steps),
                         fix_n), lp)
                 elif pull_hold:
                     if can_heal and heal_ready:

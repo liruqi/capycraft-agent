@@ -27,7 +27,8 @@
     "faerie_interval_sec": 40,
     "spell_gcd_ms": 1500,
     "far_plate_width": 115,
-    "no_forward_sec": 3
+    "no_forward_sec": 3,
+    "back_hold_sec": 4.0
   },
 
   "bindings": {
