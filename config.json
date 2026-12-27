@@ -28,7 +28,8 @@
     "spell_gcd_ms": 1500,
     "far_plate_width": 115,
     "no_forward_sec": 3,
-    "back_hold_sec": 4.0
+    "back_hold_sec": 4.0,
+    "clog_silent_sec": 6.0
   },
 
   "bindings": {

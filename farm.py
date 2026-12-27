@@ -5,15 +5,20 @@
      Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
   2) 确认目标 → 转身正对目标 → 按 C 精灵火（起手）→ 猎豹形态按技能循环输出：
      4 爪击 ×4 次 → 2 凶猛撕咬 ×1 次 循环（不再按 1 宏）；每 40s 补一次 C 精灵火
-     （按键间隔 = GCD + 80ms，不按空；精灵火占 1.5s 法术 GCD）
+     （按键间隔 = GCD + 80ms，不按空；精灵火占 1.5s 法术 GCD）。
+     按 c 之前必须确认目标框里真的选中了怪（本地像素判断黄名字/红血条，不靠可能误读的模型缓存）；
+     没选中 → 先 Tab 选最近的怪，Tab 不行再鼠标左键点名字板中心；还是没选中就不按 c（避免空放 c 后面都打不到）
   3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
        战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
-       红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错），所以统一 OCR 解析文字内容：
+       红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错；闪躲/招架/格挡/未命中归类为 miss：
+       不算战斗/不算受伤，但算“技能打到怪”的关联记录），所以统一 OCR 解析文字内容：
        只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标（已进入战斗/刚进战斗 3s 内例外：不自动往前走）
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 最近在挨打且怪物还没掉血 → 同时按当前循环技能（4 或 2）+ 按 S 后退（直到怪物掉血为止，不限步数）；
-       ③ 怪物一掉血（mob_losing_hp）立即停退原地打；战斗中每 40s 补一次精灵火（c）
+       ③ 44442 循环按了多次但战斗记录连续 CLOG_SILENT_SEC(6s) 没有任何关联记录（也没你击中/未命中/报错，
+       也没受到伤害）→ 判定怪在屁股后面打你 → 同样边按技能边按 S 后退；战斗记录一出现/目标掉血就停退；
+       怪物一掉血（mob_losing_hp）立即停退原地打；战斗中每 40s 补一次精灵火（c）
      - 发现自己掉血（界面后台线程看到 HP 下降 / OCR 看到“受到伤害”）→ 不等本轮模型结果、不等死亡确认/拾取：
        立刻进入快速反击：Tab 选最近的怪（直发，1.2s 重试）→ 44442 循环 + 同时按 S 后退
        （被打就反击+后退，直到怪物掉血为止，不先补精灵火；不再限“最多 3 步”）；
@@ -170,6 +175,10 @@ COMBAT_BACK_HOLD_SEC = max(0.5, min(5.0, float(cfg.get("combat.back_hold_sec", 4
 COMBAT_BACK_LATCH_SEC = max(COMBAT_HURT_RECENT_SEC, COMBAT_RECENT_SEC)
                                    # 被打一次后这么多秒内都算“还在挨打”→ 继续边反击边按 S 后退（直到怪物掉血为止）；
                                    # 用 10s 而不是 3s：掉血/战斗记录信号间隔就有 4~8s，3s 窗口会退两步就断掉
+CLOG_SILENT_SEC = max(2.0, min(15.0, float(cfg.get("combat.clog_silent_sec", 6.0))))
+                                   # 44442 技能按了多次、战斗记录里连续这么久没有任何关联记录（既没你击中/未命中/报错，
+                                   # 也没挨打）→ 判定怪在背后/没选中 → 边按技能边按 S 后退
+CLOG_SILENT_MIN_PRESSES = 3        # 至少按过几次 4/2 技能才用上面的静默判定（避免刚起手 OCR 还没跑完就误退）
 APPROACH_STEP_MS = 1200            # 游戏提示“离得太远”时每次主动按住 W 走向目标的时长
 CLOG_CROP_RIGHT = 470              # 战斗记录文字区（左下角）：右边到 x=470
 CLOG_CROP_TOP = 265                # 距窗口底边 265px
@@ -238,7 +247,10 @@ def _clog_normalize(s):
 
 
 def classify_log_line(s):
-    """战斗记录一行文字 → hurt / hit / too_far / facing / death / noise（判定顺序：报错→挨打→输出→死亡→噪音）"""
+    """战斗记录一行文字 → hurt / hit / too_far / facing / miss / death / noise
+    （判定顺序：报错→未命中→挨打→输出→死亡→噪音）
+    miss（闪躲/招架/格挡/未命中/抵抗）不算受到伤害/不算战斗，但它是“技能确实打到怪”的关联记录：
+    44442 循环时战斗记录里只要还有 miss/报错/hit/hurt 就说明怪在正面；完全没有任何关联记录 → 怪在背后 → 后退。"""
     t = _clog_normalize(s)
     if not t:
         return "noise"
@@ -247,7 +259,7 @@ def classify_log_line(s):
     if _CLOG_TOO_FAR_PAT.search(t):
         return "too_far"
     if _CLOG_MISS_PAT.search(t):
-        return "noise"      # “发起了攻击。你闪躲开了/没有击中你”：没打到，不算受到伤害
+        return "miss"       # “发起了攻击。你闪躲开了/没有击中你”：没打到，不算受到伤害/不算战斗
     if _CLOG_AURA_PAT.search(t):
         return "noise"      # “受到了女妖诅咒效果的影响”：中了 debuff 提示，不是挨了一下
     if _CLOG_HURT_PAT.search(t):
@@ -259,6 +271,10 @@ def classify_log_line(s):
     if _CLOG_NOISE_PAT.search(t):
         return "noise"
     return "noise"
+
+
+# 战斗记录里只要出现下面这些分类，都算“和当前战斗/技能有关的记录”（用于“按了 44442 却毫无记录 = 怪在背后”的判定）
+CLOG_RELATED_KINDS = ("hit", "hurt", "too_far", "facing", "miss", "death")
 
 
 def _clog_sim(a, b):
@@ -650,6 +666,98 @@ def target_alive(im, lp=None, force=False):
 def ocr_target_name(im, lp=None, force=False):
     """目标框里的怪物名（模型直接读，与血量同一次调用）"""
     return read_ui(im, lp, force=force).get("target") or ""
+
+
+# 目标框本地像素检测（客户区 1243x1025 实测：目标框名字黄字 x≈292~353, y≈79~90；红血条 x≈267~379, y≈84~108）：
+# 视觉模型偶尔会把“空的/已消失的目标框”误读成有目标（20:43 日志：目标名两次读不出、却报目标框有血条 HP≈100%，
+# 随后按 c 空放、6s 后误判“目标死亡”）。本地检测不依赖模型缓存，按 c 精灵火前和判“目标死亡”时都以它为准。
+TGT_NAME_BOX = (262, 74, 400, 94)     # 目标框怪物名字（黄字）
+TGT_BAR_BOX = (264, 82, 384, 110)     # 目标框红色血条
+
+
+def target_selected_local(im):
+    """本地像素判断目标框里是否真的选中了活着的怪（黄名字文字 或 红血条）。
+    返回 True=有选中目标 / False=目标框里没有选中怪 / None=图片尺寸不匹配等读不了（调用方退回模型结果）。"""
+    try:
+        rgb = im.convert("RGB")
+        W, H = rgb.size
+        if W < TGT_NAME_BOX[2] + 2 or H < TGT_BAR_BOX[3] + 2:
+            return None
+        px = rgb.load()
+        yel = 0
+        for y in range(TGT_NAME_BOX[1], TGT_NAME_BOX[3]):
+            for x in range(TGT_NAME_BOX[0], TGT_NAME_BOX[2]):
+                r, g, b = px[x, y]
+                if r >= 180 and g >= 130 and b <= 90 and (r - b) >= 100:
+                    yel += 1
+        if yel >= 60:                       # 实测选中目标时黄字约 380 像素（低血量/满血都在）
+            return True
+        red = 0
+        for y in range(TGT_BAR_BOX[1], TGT_BAR_BOX[3], 2):
+            for x in range(TGT_BAR_BOX[0], TGT_BAR_BOX[2], 2):
+                r, g, b = px[x, y]
+                if r >= 95 and g <= 45 and b <= 45 and (r - g) >= 55 and (r - b) >= 50:
+                    red += 1
+        return red >= 60                    # 实测满血红条约 330（隔行隔列）；棕色地形 g 偏高不会误报
+    except Exception:
+        return None
+
+
+def target_selected(im, lp=None, force=False):
+    """目标框里是否真的选中了活着的怪：本地像素优先（可读时直接否决/确认模型缓存），
+    本地读不了（窗口尺寸变了等）才退回视觉模型结果。"""
+    loc = target_selected_local(im)
+    if loc is not None:
+        return loc
+    return target_alive(im, lp, force=force)
+
+
+def left_click(ch, x, y):
+    """鼠标左键单击（desktop_px 坐标；NOCA /mouse/click，选怪用）"""
+    r = ch.call("/mouse/click", {"target": {"point": {"space": "desktop_px", "x": int(x), "y": int(y)}},
+                                 "button": "left", "count": 1})
+    return bool(r.get("ok"))
+
+
+def ensure_target_for_c(ch, lp, why="按 c 精灵火"):
+    """按 c 精灵火前保证目标框里真的选中了怪（本地像素 target_selected；没选中就 Tab / 左键点名字板选怪）。
+    c 空放会浪费 1.5s 法术 GCD，后面 4/2 也打不到（20:43 日志：按 c 时目标框其实是空的 → c 空放 → 误判目标死亡）。
+    返回 True=已选中（可以按 c）/ False=还是没选中（本轮不要按 c，先别空放）。"""
+    im = mn.grab()
+    if target_selected(im, lp):
+        return True
+    log("  ! %s 前目标框里没有选中的怪 → 先选怪（Tab / 鼠标左键点名字板），不空放 c" % why, lp)
+    # 1) Tab 选最近的怪（直发优先），最多试 2 次
+    for _ in range(2):
+        if fast_ready(lp, wait=5) and fast_tap(K_TAB):
+            ok_tab = True
+        else:
+            r = ch.key(K_TAB)
+            ok_tab = bool(r.get("ok"))
+            if not ok_tab:
+                fail_note(ch, r, lp, "按 Tab 选怪")
+        time.sleep(0.45)
+        im = mn.grab()
+        if target_selected(im, lp):
+            log("  ✓ Tab 选到目标（目标框已出现名字/血条）→ 再按 %s 精灵火" % K_FAERIE, lp)
+            return True
+    # 2) Tab 没选到 → 鼠标左键点名字板中心选怪（画面里能看到红血条名字板时）
+    bars = nv.find_enemy_bars(im)
+    nb = bars[0] if bars else None
+    if nb is not None:
+        for oy in (0, 6):
+            x, y = int(round(nb[0])), int(round(nb[1])) + oy
+            dx, dy = desk(x, y)
+            if not left_click(ch, dx, dy):
+                break
+            time.sleep(0.5)
+            im = mn.grab()
+            if target_selected(im, lp):
+                log("  ✓ 鼠标左键点名字板 (%d,%d) 选中目标（目标框已出现名字/血条）→ 再按 %s 精灵火" % (
+                    x, y, K_FAERIE), lp)
+                return True
+    log("  ! 还是没选中目标（目标框里没有怪）→ 本轮不按 %s 精灵火（避免空放浪费 GCD）" % K_FAERIE, lp)
+    return False
 
 
 def bar_text_count(im):
@@ -1225,9 +1333,14 @@ def spell_gcd_wait():
 
 def faerie_cast(ch, lp=None, reset=False, why="起手"):
     """按 c 精灵火（直接按键优先、毫秒级；兜底 NOCA）。成功记录时间并占法术 GCD；
-    reset=True（起手新目标）时连击循环重置回爪击(4)。返回是否成功。"""
+    reset=True（起手新目标）时连击循环重置回爪击(4)。返回是否成功。
+    按 c 之前必须先确认目标框里真的选中了怪（ensure_target_for_c：本地像素判定；没选中先 Tab / 左键点名字板），
+    没选中就不按 c（避免空放浪费 1.5s 法术 GCD，后面 4/2 也打不到）。"""
     now = time.time()
     _COMBO["last_faerie_try"] = now
+    if not ensure_target_for_c(ch, lp, why="%s %s 精灵火" % (why, K_FAERIE)):
+        _COMBO["last_faerie_try"] = time.time()
+        return False
     ok = False
     if fast_ready(lp, wait=5) and fast_tap(K_FAERIE, 1, 0, lp=lp):
         ok = True
@@ -1626,6 +1739,17 @@ def back_until_hit(now, last_hurt_ts, last_drop_ts, last_too_far_ts=None, hurt_w
     if last_too_far_ts and last_too_far_ts > 0.0 and (now - last_too_far_ts) <= 2.0:
         return False
     return True
+
+
+def clog_silent_back(now, silent_since, presses):
+    """44442 循环时战斗记录里一直没有任何关联记录 → 判定怪在屁股后面打你 → 边按技能边按 S 后退：
+      - silent_since：本轮连续按 4/2、且战斗记录没有任何关联记录（你击中/未命中/太远/需要面对/受到伤害/死亡）的起点；
+        任何一条关联记录出现、或目标掉血、换目标/击杀 → 调用方把 silent_since 清 0；
+      - 按过至少 CLOG_SILENT_MIN_PRESSES(3) 次技能、且静默超过 CLOG_SILENT_SEC(6s) 才退（OCR 有 1.5~3s 延迟，
+        太短会误退）；之后每个技能周期都会继续边打边退，直到战斗记录重新出现（怪转到正面）或目标掉血。"""
+    if silent_since <= 0.0 or presses < CLOG_SILENT_MIN_PRESSES:
+        return False
+    return (now - silent_since) >= CLOG_SILENT_SEC
 
 
 def reengage(ch, lp, last_bar_xy, no_walk=False):
@@ -2206,7 +2330,7 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6, fast=False):
             continue
         time.sleep(0.45)
         im = mn.grab()
-        if not target_alive(im, lp, force=True):     # Tab 换目标后强制重读模型
+        if not target_selected(im, lp, force=True):     # Tab 换目标后确认真的选中了怪（本地像素优先，读不了才重读模型）
             continue
         nm = ""
         if target_names:
@@ -2562,6 +2686,8 @@ def main():
     combat_enter_ts = 0.0      # 最近一次进入战斗（in_fight_now 由 False → True）的时间（刚进战斗 COMBAT_NO_FORWARD_SEC 内绝不往前走）
     was_in_fight = False
     last_combat_heal_ts = 0.0  # 上次“战斗中怪离得远 → 变人形给自己回血”的时间（限频）
+    silent_since = 0.0         # 连续按 4/2 技能但战斗记录没有任何关联记录的起点（0=无；clog_silent_back → 按 S 后退）
+    silent_presses = 0         # 这段静默期间已按 4/2 的次数
     if heal_hp > 0:
         log("回血开启：HP < %d%% 时（启动/战斗结束/逃跑后/脱战）→ 变人形、F1 选自己、人形态按 %s 回血，回完变回猎豹" % (
             int(heal_hp * 100), K_HUMAN_HEAL), lp)
@@ -2619,6 +2745,11 @@ def main():
         #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
         #   红字“你离得太远了/必须面对目标”也不算战斗，分别触发走向目标/转身）。
         for _ts_ev, kind, ln in clog_drain():
+            if kind in CLOG_RELATED_KINDS:
+                # 战斗记录里有和当前打架相关的记录（打中/被击中/太远/需要面对/未命中/死亡）→ 说明技能/战斗还在被记录，
+                # 重置“按了 44442 却没有任何关联记录”的静默计时（怪不在背后）
+                silent_since = 0.0
+                silent_presses = 0
             if kind == "hurt":
                 hurt_hist_note(hurt_hist, now)
                 last_hurt_ts = max(last_hurt_ts, now)
@@ -2651,6 +2782,9 @@ def main():
                 if now - last_log_log > 6.0:
                     last_log_log = now
                     log("  ! 战斗记录：需要面对目标（%s）→ 战斗中靠按 S 后退/脱战转身正对" % ln[:36], lp)
+            elif kind == "miss":
+                # 闪躲/招架/格挡/未命中/抵抗：不算战斗/不算受伤，但说明技能确实打到怪了（怪在正面），只重置静默计时
+                pass
 
         # 后台线程（界面模型看到 HP 下降 / OCR 线程识别到“受到伤害”文字）已经记下挨打时间 → 主循环不等本轮模型结果，
         # 立刻按战斗处理（马上 44442 循环 + S 后退，别等）。
@@ -2665,7 +2799,9 @@ def main():
         hp = ui.get("hp")
         hp = float(hp) if hp is not None else 0.0
         t_hp_ui = ui.get("target_hp")
-        alive = target_alive(im)
+        # 目标是否真的选中了活着的怪：本地像素优先（模型偶尔把空目标框误读成有目标 → 按 c 空放/误判目标死亡）
+        alive = target_selected(im, lp)
+        # 注意：alive 判 False 是为“没选中怪”（Tab/左键选怪），不再单靠模型缓存
         if hp > 0.02:
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.006:
                 hurt_hist_note(hurt_hist, now)
@@ -2685,6 +2821,8 @@ def main():
                 engaged = True
                 last_our_hit_ts = now
                 last_drop_ts = now
+                silent_since = 0.0          # 目标掉血了 → 说明技能打到了（怪不在背后）
+                silent_presses = 0
                 back_steps = 0              # 打到怪了（目标掉血）→ 停止按 S 后退，步数清零
                 no_dmg_batches = 0
                 fix_n = 0
@@ -2889,6 +3027,8 @@ def main():
                     p_hp_min = None
                     hit_ok = False
                     back_steps = 0
+                    silent_since = 0.0
+                    silent_presses = 0
                     presses = 0
                     hit_presses = 0
                     no_dmg_batches = 0
@@ -2915,20 +3055,27 @@ def main():
                 time.sleep(0.05)
                 continue
             atk_key = combo_next_key()
-            # 正在挨打（最近 3s 自己掉过血）就边按 4/2 边按 S 后退，**直到怪物掉血为止**（不限 3 步）：
+            # 正在挨打（最近 10s 挨过打）或“44442 循环但战斗记录没有任何关联记录 → 怪在屁股后面打你”就边按 4/2 边按 S 后退，
+            # **直到怪物掉血 / 战斗记录重新出现关联记录为止**（不限步数）；
             # 目标一掉血（mob_losing_hp）立刻停止后退；之后若又一直挨打且怪不掉血 → 继续边打边退
-            do_back = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts)
+            clog_back = clog_silent_back(time.time(), silent_since, silent_presses)
+            do_back = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts) or clog_back
+            if silent_since <= 0.0:
+                silent_since = time.time()
+            silent_presses += 1
+            back_why = ("44442 循环但战斗记录没有任何关联记录 → 怪在背后/没选中，按 S 后退" if clog_back
+                        else "挨打且怪还没掉血，按 S 后退到目标掉血")
             presses += 1
             last_attack_ts = time.time()
-            # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（挨打且怪还没掉血时）同时按住 S 后退
+            # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（挨打/无记录时）同时按住 S 后退
             if fast_ready(lp, wait=5) and fast_attack_step(
                     atk_key, 1, ATTACK_INTERVAL,
                     K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0, lp=lp):
                 combo_advance()
                 if do_back:
                     back_steps += 1
-                    log("  ! 战斗中 → 边按 %s 边按 S 后退（第 %d 步，直到目标掉血才停，不等模型）" % (
-                        atk_key, back_steps), lp)
+                    log("  ! 战斗中 → 边按 %s 边按 S 后退（第 %d 步：%s，不等模型）" % (
+                        atk_key, back_steps, back_why), lp)
                 time.sleep(0.03)
                 continue
             # 兜底：直接按键不可用（窗口不在前台/按键映射未知）→ 走 NOCA
@@ -2936,7 +3083,7 @@ def main():
                 r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                 if r.get("ok"):
                     back_steps += 1
-                    log("  ! 战斗中 → 边打边退（按 S 第 %d 步，直到目标掉血才停，不等模型）" % back_steps, lp)
+                    log("  ! 战斗中 → 边打边退（按 S 第 %d 步：%s，不等模型）" % (back_steps, back_why), lp)
                 else:
                     fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.1)
@@ -3004,6 +3151,8 @@ def main():
                     fix_n = 0
                     face_streak = 0
                     back_steps = 0
+                    silent_since = 0.0
+                    silent_presses = 0
                     t_hp_min = None
                     p_hp_min = None
                     continue
@@ -3021,6 +3170,8 @@ def main():
             engaged = False
             hit_ok = False
             back_steps = 0
+            silent_since = 0.0
+            silent_presses = 0
             add_seen = []
             t_hp_min = None         # 下一轮用后台缓存的目标血量建立基线（避免旧目标血量误判掉血）
             p_hp_min = hp if hp > 0.02 else None
@@ -3155,13 +3306,18 @@ def main():
                         log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
                     continue
             # 战斗中、怪还没掉血 → 不左右转：被挨打时边按技能边按 S 后退（直到怪物掉血为止，不限步数）；
-            # 怪一掉血立刻停止后退原地打；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
-            backpedal = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts) \
-                and (not fresh_pull) and (not pull_grace) and (not just_formed)
+            # “44442 循环但战斗记录没有任何关联记录（既没打中/未命中/报错，也没挨打）”→ 怪在背后 → 也要按 S 后退；
+            # 怪一掉血/记录一出现立刻停止后退原地打；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
+            clog_back = clog_silent_back(time.time(), silent_since, silent_presses)
+            backpedal = clog_back or (
+                back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts)
+                and (not fresh_pull) and (not pull_grace) and (not just_formed))
+            back_why = ("44442 循环但战斗记录没有任何关联记录 → 怪在背后/没选中，按 S 后退" if clog_back
+                        else "挨打且怪还没掉血，按 S 后退到目标掉血")
             if backpedal:
                 if fast_ready(lp, wait=0) and fast_tap(K_BACKWARD, 1, 0, COMBAT_BACK_MS):
                     back_steps += 1
-                    log("  ! 战斗中 → 按 S 后退调整朝向（第 %d 步，直到目标掉血才停）" % back_steps, lp)
+                    log("  ! 战斗中 → 按 S 后退调整朝向（第 %d 步：%s）" % (back_steps, back_why), lp)
                 else:
                     r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                     if r.get("ok"):
@@ -3182,6 +3338,9 @@ def main():
                 time.sleep(0.05)
                 continue
             atk_key = combo_next_key()
+            if silent_since <= 0.0:
+                silent_since = time.time()
+            silent_presses += 1
             presses += 1
             # 直接按键（毫秒级；间隔由上面的 GCD 等待保证），不再等 NOCA 2~3s 往返
             if fast_ready(lp, wait=0) and fast_tap(atk_key, 1, 0, lp=lp):
@@ -3193,7 +3352,7 @@ def main():
             last_attack_ts = time.time()
             time.sleep(0.25)               # 等画面刷新（按完到渲染完成）
             im2 = mn.grab()
-            if not target_alive(im2):       # 只读后台缓存，不再强制等模型
+            if not target_selected(im2, lp):    # 本地像素判目标框是否还有选中怪（模型缓存不可靠）
                 continue                    # 目标没了 → 下一轮走死亡/拾取
             hp2 = hp_fraction(im2)
             t_hp2 = target_hp_frac(im2)
@@ -3273,6 +3432,8 @@ def main():
                     face_streak = 0
                     approach_n = 0
                     back_steps = 0
+                    silent_since = 0.0
+                    silent_presses = 0
                     t_hp_min = None
                     p_hp_min = None
                     last_tab_ts = 0.0
@@ -3300,6 +3461,8 @@ def main():
                 face_streak = 0
                 approach_n = 0
                 back_steps = 0
+                silent_since = 0.0
+                silent_presses = 0
                 t_hp_min = None
                 p_hp_min = None
                 last_tab_ts = 0.0
@@ -3336,6 +3499,8 @@ def main():
                     face_streak = 0
                     approach_n = 0
                     back_steps = 0
+                    silent_since = 0.0
+                    silent_presses = 0
                     t_hp_min = None
                     p_hp_min = None
                     last_tab_ts = 0.0
@@ -3456,7 +3621,7 @@ def main():
         #    正在掉血/挨打时绝不在这里等模型确认死亡/拾取：先反击（fast_fight 已优先处理；这里再兜底一次）
         if was_fighting and (not being_hurt(2.5)):
             time.sleep(0.18)
-            if target_alive(mn.grab(), lp, force=True):     # 战斗数字/动画偶尔挡住目标框，再确认一次
+            if target_selected(mn.grab(), lp, force=True):  # 本地像素确认目标框还有怪（模型缓存偶尔误报空目标框/误判死亡）
                 continue
             kills += 1
             last_death_ts = time.time()
@@ -3478,6 +3643,8 @@ def main():
             p_hp_min = None
             last_tab_ts = 0.0
             verified = None
+            silent_since = 0.0
+            silent_presses = 0
             empty_scans = 0
             cur_pos = None
             fight_t0 = 0.0
@@ -3526,6 +3693,8 @@ def main():
                 face_streak = 0
                 approach_n = 0
                 back_steps = 0
+                silent_since = 0.0
+                silent_presses = 0
                 t_hp_min = None
                 p_hp_min = None
                 last_tab_ts = 0.0
