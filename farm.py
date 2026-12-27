@@ -10,11 +10,11 @@
      没选中 → 先 Tab 选最近的怪，Tab 不行再鼠标左键点名字板中心；还是没选中就不按 c（避免空放 c 后面都打不到）
   3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
-       战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
-       红字有“受到伤害”/“必须面对目标”报错；闪躲/招架/格挡/未命中归类为 miss：
+       战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失”不算；红字只有“受到伤害”报错；
+       距离/朝向报错不在战斗记录里，只有游戏语音；闪躲/招架/格挡/未命中归类为 miss：
        不算战斗/不算受伤，但算“技能打到怪”的关联记录），所以统一 OCR 解析文字内容：
-       只有“击中/造成伤害”类文字才算战斗（近战够不着/朝向不对时战斗记录里没有任何文字，只有游戏语音提示；
-       距离改用动作条按键数字颜色判断）
+       只有“击中/造成伤害”类文字才算战斗；“X死亡了/你杀死了X”= 之前战斗的目标已死 → 刚脱战
+       （除非还在持续掉血 = 同时对抗多个怪）；近战够不着/朝向不对没有文字记录，距离改用动作条按键数字颜色判断
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 最近在挨打且怪物还没掉血 → 同时按当前循环技能（4 或 2）+ 按 S 后退（直到怪物掉血为止，不限步数）；
        ③ 44442 循环按了多次但战斗记录连续 CLOG_SILENT_SEC(6s) 没有任何关联记录（也没你击中/未命中/报错，
@@ -214,13 +214,12 @@ def desk(x, y):
 
 # ---------------- 战斗记录文字解析（OCR） ----------------
 # 战斗记录/聊天框左下角同时混着多种信息，仅靠颜色无法区分（白字既有“你击中X造成163点伤害”也有
-# “获得10点能量/效果消失/X死亡了”；红字有“受到伤害”/“必须面对目标”报错；近战够不着/朝向不对游戏只有语音提示，
-# 战斗记录里没有任何文字——所以不解析“离得太远”，距离用动作条按键数字颜色判断），
+# “获得10点能量/效果消失/X死亡了”；红字有“受到伤害”报错；近战够不着/朝向不对时游戏只有语音提示，
+# 战斗记录里没有任何文字——所以不解析距离/朝向报错，距离用动作条按键数字颜色判断），
 # 所以用本地轻量 OCR（RapidOCR，纯 CPU，依赖装在项目 .pydeps/ 下，见 README）识别文字内容，后台线程持续跑、
 # 主循环只取事件队列绝不阻塞。分类见 classify_log_line：
 #   hurt    怪物击中你（受到伤害）  → 被攻击 = 战斗中
 #   hit     你击中怪物造成伤害       → 自己输出 = 战斗中
-#   facing  必须面对目标             → 不是战斗，转身正对目标
 #   noise   获得能量/效果消失/死亡提示/聊天等 → 忽略，不能作为战斗依据
 _PYDEPS = os.path.join(HERE, ".pydeps")
 _CLOG_OCR = None
@@ -233,14 +232,13 @@ _CLOG_STARTED = False
 _CLOG_THREAD = None
 _CLOG_LOG = None
 
-# 注意：“目标不在你的视野内”是怪在角色侧后/背后的朝向报错（要转身/调整朝向），归 facing；
-# 不再匹配“离得太远/超出范围”：近战够不着时游戏只播语音，战斗记录里永远不会有这类文字（旧 too_far 分支是死代码）
-_CLOG_FACING_PAT = re.compile(r"面对目标|背对目标|朝向不对|不在你的?前方|不在.{0,4}视野")
+# 不匹配“离得太远/超出范围/必须面对目标/不在视野”：近战够不着或朝向不对时游戏只播语音，
+# 战斗记录里永远不会有这类文字（旧 too_far/facing 分支都是死代码）
 _CLOG_MISS_PAT = re.compile(r"闪躲|躲闪|躲开|招架|格挡|未命中|没有击中|抵抗")
 _CLOG_AURA_PAT = re.compile(r"受到.{0,12}效果的影响")
 _CLOG_HURT_PAT = re.compile(r"(击中|攻击|打击|重击|碾压|命中)你|对你造成|你受到|你承受|你被.{0,8}(击中|攻击|打击|伤害)")
 _CLOG_HIT_PAT = re.compile(r"造成.{0,8}伤害|你击中|你攻击|你打中|你的.{0,16}击中")
-_CLOG_DEATH_PAT = re.compile(r"死亡了|已经死亡|被击杀|死掉了")
+_CLOG_DEATH_PAT = re.compile(r"死亡了|死[亡广七王厂户]了|死掉了|杀死了|被击杀|已经死亡")
 _CLOG_NOISE_PAT = re.compile(r"获得|能量|法力|怒气|消失|复活")
 
 
@@ -249,15 +247,13 @@ def _clog_normalize(s):
 
 
 def classify_log_line(s):
-    """战斗记录一行文字 → hurt / hit / facing / miss / death / noise
-    （判定顺序：报错→未命中→挨打→输出→死亡→噪音；近战够不着/朝向不对没有文字记录，不分类）
+    """战斗记录一行文字 → hurt / hit / miss / death / noise
+    （判定顺序：未命中→挨打→输出→死亡→噪音；距离/朝向报错没有文字记录，不分类）
     miss（闪躲/招架/格挡/未命中/抵抗）不算受到伤害/不算战斗，但它是“技能确实打到怪”的关联记录：
     44442 循环时战斗记录里只要还有 miss/报错/hit/hurt 就说明怪在正面；完全没有任何关联记录 → 怪在背后 → 后退。"""
     t = _clog_normalize(s)
     if not t:
         return "noise"
-    if _CLOG_FACING_PAT.search(t):
-        return "facing"
     if _CLOG_MISS_PAT.search(t):
         return "miss"       # “发起了攻击。你闪躲开了/没有击中你”：没打到，不算受到伤害/不算战斗
     if _CLOG_AURA_PAT.search(t):
@@ -274,7 +270,7 @@ def classify_log_line(s):
 
 
 # 战斗记录里只要出现下面这些分类，都算“和当前战斗/技能有关的记录”（用于“按了 44442 却毫无记录 = 怪在背后”的判定）
-CLOG_RELATED_KINDS = ("hit", "hurt", "facing", "miss", "death")
+CLOG_RELATED_KINDS = ("hit", "hurt", "miss", "death")
 
 
 def _clog_sim(a, b):
@@ -373,20 +369,15 @@ def _clog_ocr_lines(im):
 
 def clog_events_for(prev, lines):
     """一次 OCR 结果 → 本次要上报的事件 [(kind, line)]：
-    - 只看新出现的行（clog_new_lines），提取 hurt/hit/facing；
-    - “必须面对目标”报错重复按技能会反复出现同一行（底部文字一直不变，按行 diff 看不出来）：
-      只要底部最新一行仍是这类报错，每轮 OCR 都再报一次（主循环限频转身），否则走一步就断。"""
+    只看新出现的行（clog_new_lines），提取 hurt/hit/miss/death；
+    距离/朝向报错不在战斗记录里（只有游戏语音），不解析，也不需要底部行重复上报。"""
     if prev is None:
         return []              # 首帧只建立基线，不把窗口里原本就有的旧文字当成新事件
     events = []
     for ln in clog_new_lines(prev, lines):
         k = classify_log_line(ln)
-        if k in ("hurt", "hit", "facing"):
+        if k in ("hurt", "hit", "miss", "death"):
             events.append((k, ln))
-    if lines:
-        k_bottom = classify_log_line(lines[-1])
-        if k_bottom == "facing" and not any(k == "facing" for k, _ in events):
-            events.append((k_bottom, lines[-1]))
     return events
 
 
@@ -448,7 +439,7 @@ def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
     - 自身最近 COMBAT_LOG_REFRESH_SEC(2s) 内还在掉血（last_hurt_ts）→ 仍在挨打 = 战斗中（主依据）；
     - 最近 2s 内自己还打中过目标（last_hit_ts）→ 仍在输出 = 战斗中；
     - 战斗记录文字解析出“造成伤害”类文字（last_log_ts：怪物击中你 / 你击中怪物造成伤害）→ 战斗中；
-      “获得能量/效果消失/X死亡了/面对目标报错/聊天”已按文字内容过滤，不会刷新 last_log_ts。
+      “获得能量/效果消失/X死亡了/聊天”已按文字内容过滤，不会刷新 last_log_ts。
     HP 停止下降 2s 即视为脱战，不看血满不满。"""
     if last_hurt_ts > 0.0 and (now - last_hurt_ts) < COMBAT_LOG_REFRESH_SEC:
         return True
@@ -673,11 +664,26 @@ def ocr_target_name(im, lp=None, force=False):
 # 随后按 c 空放、6s 后误判“目标死亡”）。本地检测不依赖模型缓存，按 c 精灵火前和判“目标死亡”时都以它为准。
 TGT_NAME_BOX = (262, 74, 400, 94)     # 目标框怪物名字（黄字）
 TGT_BAR_BOX = (264, 82, 384, 110)     # 目标框红色血条
+TGT_DEAD_BOX = (300, 95, 350, 113)    # 目标框“死亡”两字（黄色，名字下方；实测 x≈313~335, y≈97~108）
+DEATH_CLEAR_HOLD_SEC = 8.0            # OCR 看到目标死亡后这段时间内，一停止掉血就按“刚脱战”处理
+DEATH_ALIVE_FORCE_SEC = 3.0           # 刚脱战后目标框本地读不了（尺寸变了）时，这段时间内强制 alive=False
 
 
-def target_selected_local(im):
-    """本地像素判断目标框里是否真的选中了活着的怪（黄名字文字 或 红血条）。
-    返回 True=有选中目标 / False=目标框里没有选中怪 / None=图片尺寸不匹配等读不了（调用方退回模型结果）。"""
+def target_dead_local(im):
+    """本地像素判断目标框里显示的目标是否已经死亡（尸体仍被选中/目标框残留）：
+    - 名字下方出现黄色“死亡”字样（实测约 60~90 像素，存活时为 0）；
+    - 或者有黄色目标名字但红色血条完全空了（实测死亡红像素 0、存活满血约 1470，逐像素统计；
+      HP 1% 的残血条也有 ~20 像素，阈值 <8 不会误判）。
+    返回 True=已死亡 / False=不是死亡状态 / None=图片尺寸不匹配等读不了（调用方退回模型/OCR）。"""
+    px_info = _target_pixels(im)
+    if px_info is None:
+        return None
+    yel, red, dead_txt = px_info
+    return bool(dead_txt >= 12 or (yel >= 60 and red < 8))
+
+
+def _target_pixels(im):
+    """目标框区域黄名字像素 / 红血条像素 / “死亡”黄字像素（读不了返回 None）。"""
     try:
         rgb = im.convert("RGB")
         W, H = rgb.size
@@ -690,17 +696,36 @@ def target_selected_local(im):
                 r, g, b = px[x, y]
                 if r >= 180 and g >= 130 and b <= 90 and (r - b) >= 100:
                     yel += 1
-        if yel >= 60:                       # 实测选中目标时黄字约 380 像素（低血量/满血都在）
-            return True
+        dead_txt = 0
+        for y in range(TGT_DEAD_BOX[1], TGT_DEAD_BOX[3]):
+            for x in range(TGT_DEAD_BOX[0], TGT_DEAD_BOX[2]):
+                r, g, b = px[x, y]
+                if r >= 180 and g >= 130 and b <= 90 and (r - b) >= 100:
+                    dead_txt += 1
         red = 0
-        for y in range(TGT_BAR_BOX[1], TGT_BAR_BOX[3], 2):
-            for x in range(TGT_BAR_BOX[0], TGT_BAR_BOX[2], 2):
+        for y in range(TGT_BAR_BOX[1], TGT_BAR_BOX[3]):
+            for x in range(TGT_BAR_BOX[0], TGT_BAR_BOX[2]):
                 r, g, b = px[x, y]
                 if r >= 95 and g <= 45 and b <= 45 and (r - g) >= 55 and (r - b) >= 50:
                     red += 1
-        return red >= 60                    # 实测满血红条约 330（隔行隔列）；棕色地形 g 偏高不会误报
+        return yel, red, dead_txt
     except Exception:
         return None
+
+
+def target_selected_local(im):
+    """本地像素判断目标框里是否真的选中了活着的怪（黄名字文字 + 红血条）。
+    目标框显示“死亡” / 红血条空了（尸体）→ False（不算活目标，避免对着尸体后退+按技能）。
+    返回 True=有选中活目标 / False=没有选中活目标（空的或已死） / None=图片尺寸不匹配等读不了（调用方退回模型结果）。"""
+    px_info = _target_pixels(im)
+    if px_info is None:
+        return None
+    yel, red, dead_txt = px_info
+    if dead_txt >= 12:
+        return False                        # 名字下方明确显示“死亡”
+    if yel >= 60 and red < 8:
+        return False                        # 有目标名字但血条空 → 尸体（存活目标实测红血条约 1470 像素）
+    return bool(yel >= 60 or red >= 60)
 
 
 def target_selected(im, lp=None, force=False):
@@ -1758,6 +1783,18 @@ def no_forward_window(now, combat_enter_ts):
     return COMBAT_NO_FORWARD_SEC > 0.0 and combat_enter_ts > 0.0 and (now - combat_enter_ts) < COMBAT_NO_FORWARD_SEC
 
 
+def death_log_clears(now, last_hurt_ts, hurt_window=None):
+    """战斗记录 OCR 到“目标死亡了/你杀死了X” → 说明刚脱战（停止后退/停止攻击/去拾取/回血）。
+    例外：还在持续掉血（最近 hurt_window 秒内受过伤、或后台线程刚看到掉血）→ 可能同时对抗多个怪，继续战斗。
+    返回 True=按刚脱战处理。"""
+    hurt_window = COMBAT_HURT_RECENT_SEC if hurt_window is None else hurt_window
+    if last_hurt_ts > 0.0 and (now - last_hurt_ts) < hurt_window:
+        return False
+    if being_hurt(hurt_window):
+        return False
+    return True
+
+
 def recently_in_combat(now, combat_lock, last_hurt_ts):
     """在战斗中，或最近 COMBAT_RECENT_SEC 秒内挨过打 → 仍按“战斗中”对待（不往前走/够不着先变人形回血；
     避免战斗状态 2s/4s 窗口刚过期、下一击还没到的空档里又开始往前走）。"""
@@ -2701,7 +2738,7 @@ def main():
     except Exception as e:
         log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
     ui_reader_start(lp)
-    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/面向事件）
+    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/死亡事件）
 
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
@@ -2759,8 +2796,9 @@ def main():
     last_hurt_log = 0.0
     last_log_ts = 0.0      # 最近一次从战斗记录文字解析出“造成伤害”类文字（怪物击中你/你击中怪物）的时间
     last_log_log = 0.0     # 上次输出“战斗记录文字”日志的时间
-    last_facing_ts = 0.0   # 最近一次战斗记录出现“必须面对目标”报错的时间（→ 转身正对）
-    last_approach_ts = 0.0 # 上次执行“转身面对”的时间（限频，避免连续动作）
+    death_clear_ts = 0.0   # 最近一次 OCR 看到“目标死亡”且已停止掉血 → 刚脱战（此后短时间强制 alive=False）
+    last_death_log_ts = 0.0  # 最近一次 OCR 看到“目标死亡”的时间（之后一停止掉血就按脱战处理）
+    last_death_hold_log = 0.0  # 上次输出“目标死亡但仍在掉血”日志的时间
     fight_t0 = 0.0         # 首次打中目标（目标掉血）的时间；“打不过”计时从真正造成伤害开始
     fight_hp0 = None       # 首次打中目标时的自身血量
     fight_thp0 = None      # 首次打中目标时的目标血量
@@ -2834,7 +2872,8 @@ def main():
             fast_release_stuck(lp)
         # 战斗记录文字事件（后台 OCR 线程逐行识别并按文字内容分类，见 classify_log_line）：
         #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
-        #   红字“必须面对目标”也不算战斗，触发转身；近战够不着/朝向不对没有文字记录，只有游戏语音）。
+        #   红字只有“受到伤害”算战斗；近战够不着/朝向不对时游戏只有语音提示，战斗记录里没有文字；
+        #   “X死亡了/你杀死了X”= 之前战斗的目标已死 → 刚脱战（除非还在持续掉血 = 同时对抗多个怪））。
         for _ts_ev, kind, ln in clog_drain():
             if kind in CLOG_RELATED_KINDS:
                 # 战斗记录里有和当前打架相关的记录（打中/被击中/需要面对/未命中/死亡）→ 说明技能/战斗还在被记录，
@@ -2861,11 +2900,14 @@ def main():
                 if (not was_hit) or (now - last_log_log > 10.0):
                     last_log_log = now
                     log("  ✓ 战斗记录：你击中目标（%s）→ 已在输出" % ln[:36], lp)
-            elif kind == "facing":
-                last_facing_ts = now
+            elif kind == "death":
+                # 之前战斗的目标死了 → 刚脱战（停止后退/攻击/去拾取/回血）；除非还在持续掉血（同时对抗多个怪）。
+                # 在这里只记录时间，下面统一判断（OCR 有延迟/可能先挨一下再停血，需要等掉血窗口过期再清）
+                last_death_log_ts = max(last_death_log_ts, now)
+                last_death_ts = max(last_death_ts, now)
                 if now - last_log_log > 6.0:
                     last_log_log = now
-                    log("  ! 战斗记录：需要面对目标（%s）→ 战斗中靠按 S 后退/脱战转身正对" % ln[:36], lp)
+                    log("  ✓ 战斗记录：目标死亡（%s）→ 之前战斗的目标已死" % ln[:36], lp)
             elif kind == "miss":
                 # 闪躲/招架/格挡/未命中/抵抗：不算战斗/不算受伤，但说明技能确实打到怪了（怪在正面），只重置静默计时
                 pass
@@ -2877,15 +2919,43 @@ def main():
             last_hurt_ts = now
             hurt_hist_note(hurt_hist, now)
 
+        # OCR 看到“目标死亡了/你杀死了X” → 说明刚脱战：一停止掉血就立刻清战斗状态、停止后退/攻击，走死亡确认/拾取/回血。
+        # 例外：最近 hurt 窗口内还在持续掉血（同时对抗多个怪）→ 不清理，继续反击；等掉血停下来再清。
+        if last_death_log_ts > 0.0 and (now - last_death_log_ts) <= DEATH_CLEAR_HOLD_SEC \
+                and death_clear_ts < last_death_log_ts:
+            if death_log_clears(now, last_hurt_ts):
+                death_clear_ts = now
+                if was_fighting or engaged or hit_ok:
+                    was_fighting = True     # 刚在打的怪死了 → 交给后面的死亡确认/拾取流程
+                engaged = False
+                hit_ok = False
+                last_hurt_ts = 0.0
+                last_our_hit_ts = 0.0
+                last_drop_ts = 0.0
+                last_log_ts = 0.0
+                back_steps = 0
+                silent_since = 0.0
+                silent_presses = 0
+                t_hp_min = None
+                p_hp_min = None
+                log("  ✓ 目标已死亡 → 刚脱战：停止后退/停止攻击，去拾取/回血", lp)
+            elif now - last_death_hold_log > 6.0:
+                last_death_hold_log = now
+                log("  ! 目标已死亡但仍在持续掉血 → 可能同时对抗多个怪，继续反击", lp)
+
         # 界面信息（血量/目标框）只读后台线程持续刷新的模型缓存 —— 绝不阻塞主循环、不等模型返回。
         # 自身掉血 / 目标掉血（自己打中）都根据缓存的变化更新战斗信号。
         ui = read_ui(im, lp)
         hp = ui.get("hp")
         hp = float(hp) if hp is not None else 0.0
         t_hp_ui = ui.get("target_hp")
-        # 目标是否真的选中了活着的怪：本地像素优先（模型偶尔把空目标框误读成有目标 → 按 c 空放/误判目标死亡）
+        # 目标是否真的选中了活着的怪：本地像素优先（模型偶尔把空目标框误读成有目标 → 按 c 空放/误判目标死亡；
+        # 目标框显示“死亡”/红血条空了 → 不算活目标，避免对着尸体一直后退+按技能）
         alive = target_selected(im, lp)
-        # 注意：alive 判 False 是为“没选中怪”（Tab/左键选怪），不再单靠模型缓存
+        if alive and death_clear_ts > 0.0 and (now - death_clear_ts) < DEATH_ALIVE_FORCE_SEC \
+                and target_dead_local(im) is None:
+            alive = False       # 目标框本地读不了（窗口尺寸变了）时信任 OCR 死亡记录 → 按无目标/刚脱战处理
+        # 注意：alive 判 False 是为“没选中怪/目标已死”（Tab/左键选怪），不再单靠模型缓存
         if hp > 0.02:
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.006:
                 hurt_hist_note(hurt_hist, now)
@@ -2944,29 +3014,6 @@ def main():
         was_in_fight = in_fight_now
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
-
-        # 游戏报错“必须面对目标/目标不在你的视野内”：目标在侧面/背后 → 转身正对（有名字板用名字板；没有就原地转约 180°）。
-        # 已进入战斗/正在挨打（combat_lock）时不自动转身：战斗中全程不转向，缺朝向靠“边按技能边按 S 后退”调整
-        # （不在这里 continue 掉，否则被怪从背后打时既不反击也不后退）
-        if alive and last_facing_ts > 0.0 and (now - last_facing_ts) < 3.0 \
-                and (now - last_approach_ts) > 0.8:
-            last_facing_ts = 0.0
-            last_approach_ts = now
-            if recently_in_combat(now, combat_lock, last_hurt_ts):
-                log("  ! 需要面对目标（怪在侧面/背后）→ 战斗中不转身，靠反击+按 S 后退调整朝向", lp)
-            else:
-                nb_f = (nearest_bar(bars, last_bar) if last_bar else None) or (bars[0] if bars else None)
-                if nb_f is not None:
-                    nb2 = face_bar(ch, lp, nb_f)
-                    if nb2 is not None:
-                        last_bar = (nb2[0], nb2[1])
-                    log("  ! 需要面对目标 → 转身正对（名字板 x %d → %s）" % (
-                        nb_f[0], ("%d" % nb2[0]) if nb2 is not None else "?"), lp)
-                else:
-                    _turn_hold(ch, lp, K_TURN_R, 850, "转身面对目标")
-                    log("  ! 需要面对目标（画面里没名字板）→ 原地转身约 180°", lp)
-                time.sleep(0.15)
-                continue
 
         # 低血量且目标几乎满血（>90%）：硬拼不划算 → 按 NumLock 保持奔跑拉开距离，脱战后回血。
         # 其余低血量情况（目标已掉血 ≤90%）一律优先把当前目标打完 —— 战斗中只考虑“打”或“跑”，不中途分心
@@ -3074,6 +3121,7 @@ def main():
                     last_tab_ts = now
                     verified = True
                     verified_name = ""
+                    death_clear_ts = 0.0
                     t_hp_min = None
                     p_hp_min = None
                     hit_ok = False
@@ -3215,6 +3263,7 @@ def main():
                     log("  ! 目标名模型两次都没读出 → 目标框有血条，先不校验直接打", lp)
             verified = True
             verified_name = nm
+            death_clear_ts = 0.0
             combo_need_open()       # 新目标：起手精灵火(c)，连击循环从爪击(4)重新开始
             presses = 0
             hit_presses = 0
@@ -3738,6 +3787,7 @@ def main():
             if ok:
                 verified = True
                 verified_name = nm
+                death_clear_ts = 0.0
                 combo_need_open()       # 新选到的目标：起手精灵火(c)，连击循环从爪击(4)重新开始
                 presses = 0
                 hit_presses = 0
