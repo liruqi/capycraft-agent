@@ -81,11 +81,16 @@ CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
 COORD_CROP = (600, 930, 780, 965)  # 客户区坐标：“玩家 x,y” 局部放大给模型读
 OCR_PROMPT = "只输出图中“玩家”后面的两个数字，用英文逗号分隔，如 81,59。不要输出其他内容。"
 PX_PER_DEG = 1.1               # 右键拖拽转向：~1.1° 每像素
-# 目标框（客户区坐标；窗口有标题栏/无边框时整体平移，竖直方向以玩家血条顶部为锚点，见 target_hp_frac）：
-#   当前窗口(1243x1025)实测目标血条内部 x 267~379（满宽 113px），y 86~109；顶部是金色怪物名
-TBAR_FULL_W = 113                  # 目标血条满宽（像素）；旧值 112 且裁剪右端漏了 7px → 满血被读成 93%
-TNAME_CROP = (260, 74, 375, 95)    # 目标框顶部名字行（金色文字叠在黄色血条上沿，按“金色”提取，不能按“黄色”）
-NAME_PROMPT = "只输出图中的中文文字（一行），不要解释，不要输出其他内容。"
+# 左上角玩家框 + 目标框（客户区坐标；视觉模型一次读取：玩家百分比、目标名、目标百分比）：
+#   当前窗口(1243x1025)实测玩家框 x≈62~250、目标框 x≈258~385，y≈55~125
+UI_CROP = (60, 50, 440, 140)
+UI_PROMPT = ('图中左边是玩家自己的框（框上方黄色名字是玩家名 Vaj，不是目标），右边是目标框（没选中目标时右边为空）。'
+             '只输出JSON：{"hp": 左边玩家框血条里的百分比数字, '
+             '"target": 右边目标框的怪物名字（右边为空填null，绝对不要填Vaj）, '
+             '"target_hp": 右边目标框血条里的百分比数字（右边为空填null）}。不要解释。')
+UI_CACHE_SEC = 1.0                 # 同一帧的 hp/目标名/目标血量复用一次模型结果，避免重复请求
+UI_TIMEOUT = 30
+_UI_LAST = {"ts": 0.0, "hp": None, "target_hp": None, "target": None, "ok": False}
 LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
 PX_PER_DEG_VIEW = 0.068            # （旧）右键拖拽转向系数：已废弃，改用 A/D 按键转向
 DEADZONE_X = 90                    # 名字板离屏幕中心超过这么多像素 → 角色没正对目标，要转身
@@ -166,135 +171,139 @@ def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
 
 # ---------------- 画面检测 ----------------
 
-def _hp_orange(c):
-    """玩家血条（德鲁伊职业色橙棕，实测 (194,95,8)）。"""
-    r, g, b = c
-    return r > 140 and 45 < g < 190 and b < 80 and r - g > 28
+def _ui_pct(v):
+    """模型返回的百分比（"71%" / 71 / "35"）→ 0..1 比例；解析不了或越界返回 None"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        x = float(v)
+    else:
+        m = re.search(r"\d+(?:\.\d+)?", str(v))
+        if not m:
+            return None
+        x = float(m.group(0))
+    if x < 0 or x > 100:
+        return None
+    return round(x / 100.0, 3)
 
 
-def _player_bar_top(px, W, H):
-    """玩家血条带最上面一行 y（找不到返回 83）。左上角区域里只有这一条又宽又厚的橙色横带。"""
-    rows = []
-    for y in range(45, min(140, H)):
-        xs = [x for x in range(76, min(232, W)) if _hp_orange(px[x, y])]
-        if len(xs) >= 3:
-            rows.append((y, xs))
-    if not rows:
-        return 83
-    bands = []
-    cur = [rows[0]]
-    for r in rows[1:]:
-        if r[0] - cur[-1][0] <= 2:
-            cur.append(r)
-        else:
-            bands.append(cur)
-            cur = [r]
-    bands.append(cur)
-    band = max(bands, key=lambda b: (len(b), max(len(xs) for _, xs in b)))
-    if len(band) < 6:
-        return 83
-    return band[0][0]
+def _ui_name(v):
+    """模型返回的目标名规整：null/空/含数字一律视为没有名字"""
+    if v is None:
+        return None
+    s = re.sub(r"[\s\"'“”‘’「」《》()（）\[\]{}，。,.!！?？:：]+", "", str(v))
+    if not s or s.lower() in ("null", "none", "nil", "nan", "无", "没有", "没有目标"):
+        return None
+    if re.search(r"\d", s):
+        return None
+    return s[:12]
 
 
-def hp_fraction(im):
-    """玩家头像框血量比例：动态找左上角最靠上的橙色血条（不依赖固定坐标）。
-    血条中间有分隔线和“xx%”文字，所以按行统计橙色像素找血条带，取每行橙色最左/最右的中位数
-    作为填充段；向右扫描到灰色边框列作为血条右端。
-    注意：搜索 x 必须限制在 76..232 —— 左边的金色精英龙边框和右边的目标框都有橙色/红色像素，
-    之前 x 60..245 把目标框左边框也算进来，血条右端会跳到目标框边框，100% 被误读成 70%~83%。"""
-    im = im.convert("RGB")
-    px = im.load()
-    W, H = im.size
-
-    rows = []
-    for y in range(45, min(140, H)):
-        xs = [x for x in range(76, min(232, W)) if _hp_orange(px[x, y])]
-        if len(xs) >= 3:                 # 低血量时血条只剩几个像素宽也必须能认出来
-            rows.append((y, xs))
-    if not rows:
-        return 0.0
-    bands = []
-    cur = [rows[0]]
-    for r in rows[1:]:
-        if r[0] - cur[-1][0] <= 2:
-            cur.append(r)
-        else:
-            bands.append(cur)
-            cur = [r]
-    bands.append(cur)
-    # 血条带是“又高又宽”的那条（约 18 行高）；图标/边框噪点带只有 1~5 行，不能按最靠上取
-    band = max(bands, key=lambda b: (len(b), max(len(xs) for _, xs in b)))
-    if len(band) < 6:
-        return 0.0
-    mins = sorted(min(xs) for _, xs in band)
-    maxs = sorted(max(xs) for _, xs in band)
-    x0 = mins[len(mins) // 2]
-    x1 = maxs[len(maxs) // 2]
-    clean_ys = [y for y, xs in band if max(xs) <= x1 + 3] or [y for y, _ in band]
-    xe = x1
-    for x in range(x1 + 1, min(x0 + 128, W)):
-        col = [px[x, y] for y in clean_ys]
-        grey = sum(1 for c in col if max(c) - min(c) < 26 and 90 < max(c) < 215)
-        if grey >= max(2, len(col) // 2):
-            xe = x - 1
-            break
-        xe = x
-    if xe <= x0 or x1 <= x0:
-        return 0.0
-    return round(min(1.0, (x1 - x0 + 1) / (xe - x0 + 1)), 2)
+def _ui_parse(txt):
+    """解析模型 JSON 输出；容忍 markdown 代码块、多余文字、字段缺失"""
+    if not txt:
+        return None
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(txt).strip())
+    obj = None
+    m = re.search(r"\{.*\}", s, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+        except Exception:
+            obj = None
+    if not isinstance(obj, dict):
+        obj = {}
+        mh = re.search(r'"hp"\s*:\s*"?([^",}\n]+)', s)
+        if mh:
+            obj["hp"] = mh.group(1)
+        mt = re.search(r'"target"\s*:\s*(null|"([^"]*)"|([^,}\n]+))', s, re.I)
+        if mt:
+            obj["target"] = mt.group(2) if mt.group(2) is not None else mt.group(1)
+        mth = re.search(r'"target_hp"\s*:\s*"?([^",}\n]+)', s)
+        if mth:
+            obj["target_hp"] = mth.group(1)
+        if not obj:
+            return None
+    return {"hp": _ui_pct(obj.get("hp")),
+            "target_hp": _ui_pct(obj.get("target_hp")),
+            "target": _ui_name(obj.get("target"))}
 
 
-def target_hp_frac(im):
-    """目标框血条剩余比例（纯红填充的水平跨度 / 满宽 113px）；没选中目标或目标死亡 ≈ 0。
-    注意：真实血条填充是纯红（g、b 都 ≈0，如 (178,0,0)/(114,0,0)）；
-    没选中目标时区域露出的是东瘟疫红褐色地形 (104,55,29)（g≈55、b≈30），
-    旧判定 g<70、b<70 会把地形当成满血血条 → 误判“已选中目标”，必须卡 g、b <= 25。
-    竖直位置以玩家血条顶部为锚点（窗口有无标题栏时整体平移），x 放宽到 228..430 包住整个目标框。"""
-    im = im.convert("RGB")
-    px = im.load()
-    W, H = im.size
-    py0 = _player_bar_top(px, W, H)
-    y0, y1 = max(0, py0 - 6), min(H, py0 + 34)
-    x0, x1 = 228, min(430, W)
-    cols = set()
-    xs = []
-    for y in range(y0, y1):
-        row = []
-        for x in range(x0, x1):
-            r, g, b = px[x, y]
-            if r >= 85 and g <= 25 and b <= 25 and r - g >= 60:
-                row.append(x)
-        if len(row) >= 2:
-            cols.add(y)
-            xs.extend(row)
-    if len(cols) < 2:                 # 至少 2 行有红像素才算血条填充
-        return 0.0
-    return round(min(1.0, (max(xs) - min(xs) + 1) / float(TBAR_FULL_W)), 3)
+def read_ui(im, lp=None, force=False):
+    """视觉模型读左上角玩家框 + 目标框，一次返回：
+      hp        自身血量比例 0..1（直接读玩家框里的百分比文字）
+      target_hp 目标血量比例 0..1（没有目标为 None）
+      target    目标名字（没有目标为 None）
+    结果缓存 UI_CACHE_SEC 秒，同一帧的 hp/目标/名字共享一次调用；force=True 强制重读（如按 Tab / 攻击后）。
+    模型失败时沿用上次结果，不抛异常。不再使用任何血条像素/颜色判断。"""
+    global _UI_LAST
+    now = time.time()
+    if not force and _UI_LAST["ok"] and (now - _UI_LAST["ts"]) < UI_CACHE_SEC:
+        return _UI_LAST
+    last_err = ""
+    for _ in range(2):
+        try:
+            im2 = im.convert("RGB")
+            W, H = im2.size
+            box = (max(0, UI_CROP[0]), max(0, UI_CROP[1]), min(W, UI_CROP[2]), min(H, UI_CROP[3]))
+            c = im2.crop(box)
+            c.save(os.path.join(HERE, "shots", "ui_read.png"))
+            buf = io.BytesIO()
+            c.save(buf, "PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            payload = {"model": MODEL,
+                       "messages": [{"role": "user", "content": UI_PROMPT, "images": [b64]}],
+                       "stream": False,
+                       "options": {"temperature": 0, "num_ctx": 1024, "num_predict": 64}}
+            req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=UI_TIMEOUT) as r:
+                txt = json.loads(r.read().decode("utf-8"))["message"]["content"]
+            data = _ui_parse(txt)
+            if data and data.get("hp") is not None:
+                prev = _UI_LAST
+                _UI_LAST = {"ts": time.time(), "ok": True,
+                            "hp": data["hp"], "target_hp": data["target_hp"], "target": data["target"]}
+                if (prev.get("hp") != data["hp"] or prev.get("target") != data["target"]
+                        or prev.get("target_hp") != data["target_hp"]):
+                    log("  [界面] HP %.0f%% | 目标 %s%s" % (
+                        data["hp"] * 100, data["target"] or "无",
+                        (" %.0f%%" % (data["target_hp"] * 100)) if data["target_hp"] is not None else ""), lp)
+                return _UI_LAST
+            last_err = "模型输出无法解析: %r" % str(txt)[:60]
+        except Exception as e:
+            last_err = str(e)[:90]
+        time.sleep(0.2)
+    log("  ! 界面识别失败（沿用上次结果）: %s" % last_err, lp)
+    _UI_LAST["ts"] = now - UI_CACHE_SEC + 0.5     # 半秒后再重试，避免每轮都卡在失败请求上
+    _UI_LAST["ok"] = _UI_LAST["hp"] is not None
+    return _UI_LAST
 
 
-def target_alive(im):
-    """目标框血条是否还有红色填充（有选中目标且没死）"""
-    return target_hp_frac(im) >= 0.03
+def hp_fraction(im, lp=None, force=False):
+    """自身血量比例 0..1（模型读玩家框百分比文字）"""
+    v = read_ui(im, lp, force=force).get("hp")
+    return v if v is not None else 0.0
 
 
-def _name_gold(r, g, b):
-    """目标名是金色字（r≈255,g≈209），血条底色是黄绿色（r≈g≈185）。
-    必须用 r-g 区分，否则血条也会被抠成黑块，OCR 会把“巨型瘟疫蝙蝠”误读成“巨型温控蝙蝠”。"""
-    return r > 170 and g > 95 and b < 90 and (r - g) > 25
+def target_hp_frac(im, lp=None, force=False):
+    """目标血量比例 0..1（模型读目标框百分比文字；无目标 0.0）"""
+    v = read_ui(im, lp, force=force).get("target_hp")
+    return v if v is not None else 0.0
 
 
-def target_name_pixels(im, box=TNAME_CROP):
-    """目标框名字行里的金色文字像素数：选中目标时约 300~500（金色怪物名），
-    没选中目标/名字行被地形占据时 ≈ 0（此时 OCR 会瞎编，如“2025年4月10日”）"""
-    px = im.convert("RGB").load()
-    W, H = im.size
-    n = 0
-    for y in range(box[1], min(box[3], H)):
-        for x in range(box[0], min(box[2], W)):
-            r, g, b = px[x, y]
-            if _name_gold(r, g, b):
-                n += 1
-    return n
+def target_alive(im, lp=None, force=False):
+    """目标框是否有存活目标（模型读到目标血量 >3% 或目标名）"""
+    ui = read_ui(im, lp, force=force)
+    thp = ui.get("target_hp")
+    if thp is not None:
+        return thp >= 0.03
+    return bool(ui.get("target"))
+
+
+def ocr_target_name(im, lp=None, force=False):
+    """目标框里的怪物名（模型直接读，与血量同一次调用）"""
+    return read_ui(im, lp, force=force).get("target") or ""
 
 
 def bar_text_count(im):
@@ -633,48 +642,6 @@ def name_matches(name, targets):
     return False
 
 
-def ocr_target_name(im, lp):
-    """OCR 目标框顶部的怪物名（黄色文字，掩码成白底黑字再放大识别）。
-    名字行里几乎没有黄色文字时直接返回 ""（不调用模型，避免瞎编）；
-    识别结果含数字也判为无效（怪物名里不会有数字，如“2025年4月10日”）。失败返回 "" """
-    try:
-        c = im.convert("RGB").crop(TNAME_CROP)
-        px = c.load()
-        m = Image.new("L", c.size, 255)
-        mp = m.load()
-        yellow = 0
-        for y in range(c.height):
-            for x in range(c.width):
-                r, g, b = px[x, y]
-                if _name_gold(r, g, b):
-                    mp[x, y] = 0
-                    yellow += 1
-        if yellow < 25:
-            log("  目标框名字行黄色文字像素只有 %d 个 → 不做 OCR（多半没选中目标/没有名字）" % yellow, lp)
-            return ""
-        big = m.resize((m.width * 4, m.height * 4), Image.LANCZOS)
-        big.save(os.path.join(HERE, "shots", "target_name_mask.png"))
-        buf = io.BytesIO()
-        big.save(buf, "PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        payload = {"model": MODEL,
-                   "messages": [{"role": "user", "content": NAME_PROMPT, "images": [b64]}],
-                   "stream": False, "options": {"temperature": 0, "num_ctx": 512, "num_predict": 16}}
-        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
-    except Exception as e:
-        log("  名字 OCR 失败: %s" % str(e)[:80], lp)
-        return ""
-    txt = re.sub(r"[\s\"'“”‘’「」《》()（）\[\]{}，。,.!！?？:：]+", "", txt)
-    txt = txt[:12]
-    if re.search(r"\d", txt):
-        log("  名字 OCR 结果 %r 含数字 → 判为无效（不是怪物名）" % txt, lp)
-        return ""
-    return txt
-
-
 def nameplate_elite(im, bar, lp=None):
     """看姓名板血条左侧的等级文字判断是否精英。ShaguPlates 会在等级后加后缀：
     精英="55+"、稀有精英="R+"、稀有="R"。返回 True/False/None(OCR 失败)"""
@@ -975,7 +942,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
     """回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
     直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量"""
     im = mn.grab()
-    hp0 = hp_fraction(im)
+    hp0 = hp_fraction(im, lp, force=True)
     log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
     if ensure_form(ch, lp, "humanoid") != "humanoid":
         log("  ! 变人形失败 → 本次不回血", lp)
@@ -994,10 +961,10 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         if not r2.get("ok"):
             fail_note(ch, r2, lp, "按 %s 回血" % K_HUMAN_HEAL)
         time.sleep(3.7)                   # 等读条（治疗之触最长 3.5s）+ 生效
-        hp = hp_fraction(mn.grab())
-        if hp <= 0.02:                    # 偶发读不到血条 → 再截一次
+        hp = hp_fraction(mn.grab(), lp, force=True)
+        if hp <= 0.02:                    # 偶发读不到 → 再读一次
             time.sleep(0.35)
-            hp = hp_fraction(mn.grab())
+            hp = hp_fraction(mn.grab(), lp, force=True)
         log("  回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
         if hp > 0.02 and hp >= target:
             break
@@ -1014,7 +981,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         if hp > 0.02:
             last = hp
     im = mn.grab()
-    hp = hp_fraction(im)
+    hp = hp_fraction(im, lp, force=True)
     log("  回血结束：HP %.0f%%%s" % (
         hp * 100, ("（已回到 %d%% 以上）" % int(target * 100)) if hp >= target else ("（未到 %d%%）" % int(target * 100))), lp)
     press_escape(ch, lp, "回血后清自己")  # 清掉“自己”这个目标，避免目标框误判
@@ -1153,7 +1120,7 @@ def escape_by_running(ch, lp, max_wait=25.0):
                 fail_note(ch, r, lp, "恢复自动奔跑（NumLock）")
             last_hp = None
         time.sleep(1.2)
-        hp = hp_fraction(mn.grab())
+        hp = hp_fraction(mn.grab(), lp, force=True)
         if hp <= 0.02:
             continue
         if last_hp is not None and hp < last_hp - 0.012:
@@ -1205,14 +1172,14 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6):
             continue
         time.sleep(0.45)
         im = mn.grab()
-        if not target_alive(im):
+        if not target_alive(im, lp, force=True):     # Tab 换目标后强制重读模型
             continue
         nm = ""
         if target_names:
-            nm = ocr_target_name(im, lp)
+            nm = ocr_target_name(im, lp)            # 复用上面同一次模型结果
             if not nm:
                 time.sleep(0.25)
-                nm = ocr_target_name(mn.grab(), lp)
+                nm = ocr_target_name(mn.grab(), lp, force=True)
             if not nm:
                 log("  目标 #%d 名字 OCR 失败 → 先不校验名字" % (i + 1), lp)
                 return True, ""
@@ -1578,7 +1545,7 @@ def main():
             close_menu(ch, lp, "主循环发现")
             continue
 
-        hp = hp_fraction(im)
+        hp = hp_fraction(im, lp, force=True)     # 每轮主循环用模型读一次左上角血量/目标框
         # 战斗状态判断（两个独立信号，取最近一次）：
         # ① 自身掉血 = 正在被攻击（没选中目标/看不到名字板也能知道在挨打）
         # ② 左下角常开的战斗记录刷新 = 还在战斗中（比“目标框/名字板/掉血”可靠得多）
@@ -1687,23 +1654,10 @@ def main():
             if forced:
                 log("  ! 战斗中 → 不考虑任务目标/名字，直接反击（不站着挨打）", lp)
             elif target_names:
-                ypx = target_name_pixels(im)
-                if ypx < 25:
-                    # 目标框血条有红但名字行没有黄色文字：多半没真正选中目标（或目标框没画完）→ 清掉重来
-                    log("  ! 目标框名字行没有金色文字（金像素=%d）→ 可能并未选中目标，Esc 清掉后重新找" % ypx, lp)
-                    press_escape(ch, lp, "假目标框")
-                    time.sleep(0.4)
-                    presses = 0
-                    hit_presses = 0
-                    engaged = False
-                    hit_ok = False
-                    fix_n = 0
-                    face_streak = 0
-                    continue
                 nm = ocr_target_name(im, lp)
                 if not nm:
                     time.sleep(0.25)
-                    nm = ocr_target_name(mn.grab(), lp)
+                    nm = ocr_target_name(mn.grab(), lp, force=True)
                 if nm and not name_matches(nm, target_names):
                     log("  ✗ 当前选中目标 %r 不是任务怪（要 %s）→ Esc 清掉，继续找" % (nm, " / ".join(target_names)), lp)
                     r = press_escape(ch, lp, "清非任务怪")
@@ -1716,7 +1670,7 @@ def main():
                     face_streak = 0
                     continue
                 if not nm:
-                    log("  ! 目标名 OCR 两次失败（金字像素=%d）→ 目标框确认有名字，先不校验直接打" % ypx, lp)
+                    log("  ! 目标名模型两次都没读出 → 目标框有血条，先不校验直接打", lp)
             verified = True
             verified_name = nm
             presses = 0
@@ -1835,6 +1789,7 @@ def main():
                     last_log_log = time.time()
             if m2 is not None:
                 prev_log_mask = m2
+            read_ui(im2, lp, force=True)    # 攻击后强制重读模型（目标HP/自身HP）
             if not target_alive(im2):
                 continue                    # 目标没了 → 下一轮走死亡/拾取
             hp2 = hp_fraction(im2)
@@ -2012,7 +1967,7 @@ def main():
         # 2) 刚打死（上一轮还在打，现在目标框空了）→ 右键拾取
         if was_fighting:
             time.sleep(0.18)
-            if target_alive(mn.grab()):     # 战斗数字/动画偶尔挡住目标框，再确认一次
+            if target_alive(mn.grab(), lp, force=True):     # 战斗数字/动画偶尔挡住目标框，再确认一次
                 continue
             kills += 1
             log("  目标死亡（本轮共按 1 x%d，累计击杀 %d）" % (presses, kills), lp)
