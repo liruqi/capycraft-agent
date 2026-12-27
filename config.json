@@ -25,7 +25,8 @@
     "key_hold_ms": 80,
     "form_gcd_ms": 1500,
     "faerie_interval_sec": 40,
-    "spell_gcd_ms": 1500
+    "spell_gcd_ms": 1500,
+    "far_plate_width": 115
   },
 
   "bindings": {

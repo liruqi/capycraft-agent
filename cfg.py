@@ -46,6 +46,7 @@ DEFAULTS = {
         "form_gcd_ms": 1500,        # 变猎豹触发的公共冷却（变身完先等完再按技能，否则按空）
         "faerie_interval_sec": 40,  # 精灵火（c）：起手按一次，之后每 40s 补一次
         "spell_gcd_ms": 1500,       # 精灵火等法术技能 GCD（1.5s，比猎豹技能 1.0s 长）
+        "far_plate_width": 115,     # 名字板宽 <= 此值视为目标离得远；只有“持续掉血+这么远+打不中”才允许战斗中往前走（疑似远程怪）
     },
     "bindings": {
         "enabled": True,     # 从游戏 bindings-cache.wtf 读取实际按键
