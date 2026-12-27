@@ -43,7 +43,9 @@ DEFAULTS = {
         "attack_gcd_ms": 1000,      # 猎豹形态技能 GCD（人形/法系技能为 1500）
         "gcd_margin_ms": 80,
         "key_hold_ms": 80,          # 按下到松开的保持时长（20~200ms；太短客户端采样不到整下丢失）
-        "form_gcd_ms": 1500,        # 变猎豹触发的公共冷却（变身完先等完再按 1，否则按空）
+        "form_gcd_ms": 1500,        # 变猎豹触发的公共冷却（变身完先等完再按技能，否则按空）
+        "faerie_interval_sec": 40,  # 精灵火（c）：起手按一次，之后每 40s 补一次
+        "spell_gcd_ms": 1500,       # 精灵火等法术技能 GCD（1.5s，比猎豹技能 1.0s 长）
     },
     "bindings": {
         "enabled": True,     # 从游戏 bindings-cache.wtf 读取实际按键
@@ -62,6 +64,8 @@ DEFAULTS = {
         "target_self": "",
         "map": "",
         "attack": "",
+        "combo_claw": "",           # 猎豹循环：4 爪击（攒连击点）
+        "combo_bite": "",           # 猎豹循环：2 凶猛撕咬（消耗连击点）
         "heal1": "",
         "heal2": "",
         "pull": "",
@@ -107,6 +111,9 @@ ROLE_ACTIONS = {
     "target_self": ("TARGETSELF", "f1"),
     "map": ("TOGGLEWORLDMAP", "m"),
     "attack": ("ACTIONBUTTON1", "1"),
+    # 猎豹形态输出循环（用户要求不按 1 宏，直接按技能键）：4 爪击 ×4 → 2 凶猛撕咬 ×1 循环
+    "combo_claw": ("ACTIONBUTTON4", "4"),
+    "combo_bite": ("ACTIONBUTTON2", "2"),
     "heal1": ("ACTIONBUTTON2", "2"),
     "heal2": ("ACTIONBUTTON3", "3"),
     "pull": ("ACTIONBUTTON8", "c"),

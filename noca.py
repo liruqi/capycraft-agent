@@ -54,12 +54,15 @@ except Exception:
     pass
 
 
-def call(method, path, body=None, timeout=40):
+def call(method, path, body=None, timeout=10, attempts=2):
+    """调用 NOCA HTTP 接口。timeout 默认 10s（正常请求 2~3s）；attempts 默认 2 次。
+    以前默认 timeout=40 × 3 次重试 → NOCA 动作接口一旦挂起，单个请求会卡 2 分钟，
+    主循环看起来完全没动作（回血/补 buff 都不执行）。"""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method,
                                  headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
     last_err = None
-    for attempt in range(3):
+    for attempt in range(max(1, int(attempts))):
         try:
             with urllib.request.urlopen(req, context=CTX, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
@@ -72,7 +75,8 @@ def call(method, path, body=None, timeout=40):
         except Exception as e:
             # NOCA 服务暂时连不上（连接被拒绝/超时）：稍等重试，不抛异常让脚本崩掉
             last_err = e
-            time.sleep(0.8)
+            if attempt == 0:
+                time.sleep(0.5)
     return {"ok": False, "error": "noca_unreachable", "detail": str(last_err)[:160]}
 
 
@@ -216,12 +220,12 @@ def act_hold(state_id, key, duration_ms):
     """按住某键 duration_ms 毫秒后松开（用于 W/A/S/D 行走）"""
     return call("POST", "/keyboard/keyDownUp",
                 {"state_id": state_id, "target": {"focused": True}, "key": key, "duration_ms": int(duration_ms)},
-                timeout=max(30, duration_ms / 1000 + 20))
+                timeout=max(8, duration_ms / 1000 + 6))
 
 
-def fresh():
+def fresh(timeout=8, attempts=2):
     """向 NOCA 截一次图并返回最新 state_id（每个动作前调用，避免 state_stale）"""
-    d = call("GET", "/screenshot/")
+    d = call("GET", "/screenshot/", timeout=timeout, attempts=attempts)
     if not d.get("ok"):
         raise RuntimeError("NOCA 截图失败: " + json.dumps(d, ensure_ascii=False)[:200])
     return d["data"]["state"]["header"]["state_id"]

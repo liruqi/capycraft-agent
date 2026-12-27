@@ -33,15 +33,22 @@ FOREGROUND_HWND = None   # 设置后，每次动作前要求该窗口在前台
 class Chain:
     def __init__(self):
         self.state = None
+        self._refresh_fail_ts = 0.0
 
     def refresh(self):
+        """拿最新 state_id。NOCA 无响应时短超时（5s、只试 1 次）+ 失败后 15s 内不再重复等待，
+        避免主循环（回血/补 buff/找怪）被一个挂起的 NOCA 请求卡死（主循环会继续用本地截图+直发按键）。"""
+        if time.time() - self._refresh_fail_ts < 15.0:
+            return None
         try:
-            self.state = noca.fresh()
+            self.state = noca.fresh(timeout=5, attempts=1)
+            self._refresh_fail_ts = 0.0
         except Exception:
             self.state = None
+            self._refresh_fail_ts = time.time()
         return self.state
 
-    def call(self, path, body, timeout=40, fg_wait=4.0):
+    def call(self, path, body, timeout=10, fg_wait=4.0):
         """调用 NOCA 动作接口；失败时状态可能已过期，清空状态并重试一次。
         若设置了 FOREGROUND_HWND，动作前校验游戏窗口仍在前台：被别的窗口抢焦点时先尝试切回游戏
         （最多等 fg_wait 秒），避免按键发到别的窗口（如浏览器）。仍不行才返回 not_foreground。"""
@@ -66,6 +73,8 @@ class Chain:
                     time.sleep(0.35)
             if not self.state:
                 self.refresh()
+            if not self.state:
+                return {"ok": False, "error": "noca_unreachable", "detail": "state refresh failed"}
             body2 = dict(body)
             body2["state_id"] = self.state
             r = noca.call("POST", path, body2, timeout=timeout)
@@ -84,14 +93,14 @@ class Chain:
             body["interval_ms"] = int(interval_ms)
         # 每次 NOCA 动作调用本身约 2s 开销（动作后要截屏生成新 state）；批量按键+间隔可让连按节奏 ≥1 次/秒
         return self.call("/keyboard/keyPress", body,
-                         timeout=max(30, 10 + presses * interval_ms / 1000.0))
+                         timeout=max(8, 5 + presses * interval_ms / 1000.0))
 
     def hotkey(self, keys):
         return self.call("/keyboard/hotkey", {"target": {"focused": True}, "keys": keys})
 
     def hold(self, key, duration_ms):
         return self.call("/keyboard/keyDownUp", {"target": {"focused": True}, "key": key, "duration_ms": int(duration_ms)},
-                         timeout=max(30, duration_ms / 1000 + 20))
+                         timeout=max(8, duration_ms / 1000 + 5))
 
     def drag(self, dx, dy=0, button="right", cx=646, cy=520, duration_ms=300):
         return self.call("/mouse/drag", {

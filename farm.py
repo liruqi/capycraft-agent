@@ -3,14 +3,17 @@
 逻辑（每轮循环）：
   1) 配置了任务/目标怪时先 OCR 目标框名字：不是任务怪 → Esc 清掉继续 Tab 找；
      Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
-  2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（间隔 = GCD + 80ms，不按空）
+  2) 确认目标 → 转身正对目标 → 按 C 精灵火（起手）→ 猎豹形态按技能循环输出：
+     4 爪击 ×4 次 → 2 凶猛撕咬 ×1 次 循环（不再按 1 宏）；每 40s 补一次 C 精灵火
+     （按键间隔 = GCD + 80ms，不按空；精灵火占 1.5s 法术 GCD）
   3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
        战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
        红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错），所以统一 OCR 解析文字内容：
        只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
-       ② 还没击中过目标且后退未满 3 步 → 同时按 1 + 按 S 后退（最多 3 步）；③ 击中过目标立即停退原地打
+       ② 还没击中过目标且后退未满 3 步 → 同时按当前循环技能（4 或 2）+ 按 S 后退（最多 3 步）；
+       ③ 击中过目标立即停退原地打；战斗中每 40s 补一次精灵火（c）
      - 还没进战斗时：拉怪/开打前必须先变猎豹（人形按 1 是治疗法术，伤害只剩普通攻击）；变不了猫（法力不足）
        就等回蓝；名字板偏离中心 → 转身正对；战斗记录报“离得太远/超出范围”→ 立刻按住 W 主动走向目标
        （黄名怪不还手、远处任务怪不会自己过来，只有真在挨打才按 S 后退）；按 1 没伤害 → reengage（转身/靠近/转圈找）
@@ -80,7 +83,12 @@ K_TAB = cfg.key("target_nearest")
 K_SELF = cfg.key("target_self")
 K_HEAL1 = cfg.key("heal1")
 K_HEAL2 = cfg.key("heal2")
-K_HUMAN_HEAL = K_ATTACK             # 人形态动作条 1 号位是治疗法术（猫形态 1 号位是攻击，物理上是同一个键）
+K_HUMAN_HEAL = K_ATTACK             # 人形态动作条 1 号位是治疗法术（人形回血专用，猫形态攻击不再按 1）
+K_CLAW = cfg.key("combo_claw")       # 猎豹形态：4 爪击（攒连击点）
+K_BITE = cfg.key("combo_bite")       # 猎豹形态：2 凶猛撕咬（消耗连击点）
+K_FAERIE = K_PULL                    # c 精灵火：起手 + 每 40s 补一次（也是拉怪技能）
+COMBO_KEYS = (K_CLAW, K_CLAW, K_CLAW, K_CLAW, K_BITE)   # 猎豹输出循环：4×爪击 → 2×凶猛撕咬，循环
+COMBO_DESC = "%s(爪击)×4 + %s(凶猛撕咬)×1" % (K_CLAW, K_BITE)
 
 CENTER = (646, 514)            # 客户区坐标（桌面 646,520）
 CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
@@ -96,7 +104,7 @@ UI_PROMPT = ('图中左边是玩家自己的框（框上方黄色名字是玩家
              '"target_hp": 右边目标框血条里的百分比数字（右边为空填null）}。不要解释。')
 UI_CACHE_SEC = 1.0                 # 非 farm 主循环（如测试/其他脚本）同步读取时的缓存秒数
 UI_TIMEOUT = 30
-_UI_LAST = {"ts": 0.0, "hp": None, "target_hp": None, "target": None, "ok": False}
+_UI_LAST = {"ts": 0.0, "hp": None, "target_hp": None, "target": None, "ok": False, "ok_ts": 0.0}
 _UI_LOCK = threading.RLock()       # 串行化对 Ollama 的界面识别请求
 _UI_BG_STARTED = False             # farm 主循环启动后台线程持续刷新界面信息，主循环只读缓存不等模型
 _UI_BG_STOP = False
@@ -111,14 +119,15 @@ TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 �
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
 COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 S 后退的时长（怪会追到角色正面）
 COMBAT_BACK_MAX = 3                # 一场战斗最多后退 3 步（还没打中时才退；击中过目标就停）
-COMBAT_BACK_PRESSES = 2            # 边退边打时每批按 1 的次数（少按几下，让后退更频繁）
 COMBAT_FORM_PRESSES = 3            # 战斗中从人形/熊直接变猎豹反击时，变身键后立即连按 1 的次数（跨过 GCD 保证至少命中一下）
 # GCD 按技能条公共冷却配置：猎豹形态技能 GCD 1.0s；比 GCD 多等 50~100ms 再按下一发，避免按在冷却里按空。
 # 可在 config.json 的 combat.attack_gcd_ms / combat.gcd_margin_ms 调整（人形/法系技能 GCD 为 1500ms）。
 ATTACK_GCD_MS = int(cfg.get("combat.attack_gcd_ms", 1000))
 ATTACK_GCD_MARGIN_MS = max(50, min(100, int(cfg.get("combat.gcd_margin_ms", 80))))
 ATTACK_INTERVAL = ATTACK_GCD_MS + ATTACK_GCD_MARGIN_MS
-FORM_GCD_MS = max(1200, int(cfg.get("combat.form_gcd_ms", 1500)))   # 变猎豹触发 1.5s 公共冷却（比猫技能 1.0s GCD 长，变身完立刻按 1 会按空）
+FORM_GCD_MS = max(1200, int(cfg.get("combat.form_gcd_ms", 1500)))   # 变猎豹触发 1.5s 公共冷却（比猫技能 1.0s GCD 长，变身完立刻按技能会按空）
+SPELL_GCD_MS = max(1000, int(cfg.get("combat.spell_gcd_ms", 1500)))  # 精灵火（法术类）GCD 1.5s，按完 c 要等完再按 4/2
+FAERIE_INTERVAL_SEC = max(5.0, float(cfg.get("combat.faerie_interval_sec", 40)))   # 精灵火补一次间隔（秒）
 VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
 PULL_GRACE_SEC = 4.0               # 按 C 拉怪后的等待窗口：这段时间内没掉血/没打中也不算战斗，过了就回到“转身/靠近/放弃”
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
@@ -240,14 +249,16 @@ def _clog_engine():
     _CLOG_OCR_READY = True
     try:
         if os.path.isdir(_PYDEPS) and _PYDEPS not in sys.path:
-            sys.path.append(_PYDEPS)        # 追加到末尾：缺的 cv2/shapely/pyclipper/rapidocr 从 .pydeps 补，已有包仍用系统的
+            sys.path.insert(0, _PYDEPS)     # 优先用 .pydeps：系统里若已有残缺同名包（如缺扩展的 pyclipper）不会抢占
         from rapidocr_onnxruntime import RapidOCR
         _CLOG_OCR = RapidOCR()
-        log("  战斗记录文字解析就绪：RapidOCR（识别“你击中X造成N点伤害/受到伤害/离得太远”等文字）", _CLOG_LOG)
+        log("  战斗记录文字解析就绪：RapidOCR（识别“你击中X造成N点伤害/受到伤害/离得太远”等文字，Python %s）" % (
+            sys.version.split()[0]), _CLOG_LOG)
     except Exception as e:
         _CLOG_OCR = None
-        log("  ! 战斗记录文字识别不可用（缺 rapidocr_onnxruntime，见 README「安装 Python 依赖」）→ "
-            "只用自身掉血/目标掉血判断战斗: %s" % str(e)[:80], _CLOG_LOG)
+        log("  ! 战斗记录文字识别不可用（缺依赖或 Python 版本不匹配；当前 Python %s，运行 `%s -m pip install "
+            "--target .pydeps rapidocr_onnxruntime opencv-python-headless pyyaml pyclipper shapely` 见 README）→ "
+            "只用自身掉血/目标掉血判断战斗: %s" % (sys.version.split()[0], sys.executable, str(e)[:120]), _CLOG_LOG)
     return _CLOG_OCR
 
 
@@ -479,7 +490,8 @@ def _ui_fetch_locked(im, lp=None):
             data = _ui_parse(txt)
             if data and data.get("hp") is not None:
                 prev = _UI_LAST
-                _UI_LAST = {"ts": time.time(), "ok": True,
+                _t_ok = time.time()
+                _UI_LAST = {"ts": _t_ok, "ok": True, "ok_ts": _t_ok,
                             "hp": data["hp"], "target_hp": data["target_hp"], "target": data["target"]}
                 if (prev.get("hp") != data["hp"] or prev.get("target") != data["target"]
                         or prev.get("target_hp") != data["target_hp"]):
@@ -515,6 +527,20 @@ def read_ui(im, lp=None, force=False):
         if force and _UI_BG_STARTED and _UI_LAST["ok"] and _UI_LAST["ts"] >= t_call:
             return _UI_LAST          # 后台刚好在本次调用开始后读到了新结果 → 直接复用，不重复请求
         return _ui_fetch_locked(im, lp)
+
+
+def ui_wait_hp(after_ts, timeout=12.0):
+    """等后台界面线程产出一帧时间戳 > after_ts 的新结果（不抢 _UI_LOCK / 不自己发模型请求）；
+    超时返回 None（调用方沿用上次血量或继续下一轮，避免 force=True 的同步模型请求把主循环卡住）。"""
+    if not _UI_BG_STARTED:
+        return None
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if _UI_LAST.get("ok") and _UI_LAST.get("ok_ts", 0.0) > after_ts:
+            v = _UI_LAST.get("hp")
+            return float(v) if v is not None else None
+        time.sleep(0.2)
+    return None
 
 
 def _ui_bg_loop():
@@ -620,9 +646,10 @@ def menu_open(im):
 
 
 def close_menu(ch, lp=None, why=""):
-    """主菜单开着就按 Esc 关掉（最多 3 次）。返回关闭后主菜单是否已关"""
+    """主菜单开着就按 Esc 关掉（最多 3 次）。Esc 直发优先（不依赖 NOCA）。返回关闭后主菜单是否已关"""
     for i in range(3):
-        ch.key("escape")
+        if not (fast_ready(lp, wait=3) and fast_tap("escape", 1, 0, lp=lp)):
+            ch.key("escape")
         time.sleep(0.45)
         if not menu_open(mn.grab()):
             if i == 0:
@@ -636,13 +663,15 @@ def close_menu(ch, lp=None, why=""):
 
 def press_escape(ch, lp=None, why=""):
     """按 Esc 清目标。注意：没有目标时 Esc 会弹出主菜单 → 必须立刻检测并再按 Esc 关掉，
-    否则主菜单会一直挂着挡住战斗视野（以前就是这样）。"""
-    r = ch.key("escape")
-    if not r.get("ok"):
-        ch.state = None
-        ch.refresh()
-        time.sleep(0.3)
-        return r
+    否则主菜单会一直挂着挡住战斗视野（以前就是这样）。直发 Esc 优先（不依赖 NOCA）。"""
+    r = {"ok": True}
+    if not (fast_ready(lp, wait=3) and fast_tap("escape", 1, 0, lp=lp)):
+        r = ch.key("escape")
+        if not r.get("ok"):
+            ch.state = None
+            ch.refresh()
+            time.sleep(0.3)
+            return r
     time.sleep(0.35)
     if menu_open(mn.grab()):
         log("  Esc 清目标时弹出了主菜单%s → 再按 Esc 关闭" % ("（%s）" % why if why else ""), lp)
@@ -846,9 +875,6 @@ def loot_corpse(ch, lp, anchor, tag="loot"):
 
 # ---------------- 战斗 ----------------
 
-ATTACK_BATCH = 3          # 每次调用连按 3 次 1（按 GCD 间隔，约 2.2s 一批，便于及时响应战斗）
-
-
 # ---------------- 战斗急速直发按键（绕过 NOCA 每次 2~3s 的往返，做到真正“马上反击”） ----------------
 _user32 = ctypes.windll.user32
 _VK = {
@@ -946,7 +972,12 @@ def fast_release_stuck(lp=None, force_mods=True):
             _vk_up(vk)                 # 无论系统状态如何都补发一次 KEYUP，清掉游戏侧残留
             if down:
                 fixed.append(name)
-    for name in (str(K_ATTACK), str(K_BACKWARD)):
+    _rel = []
+    for _k in (K_ATTACK, K_BACKWARD, K_CLAW, K_BITE, K_FAERIE):
+        _k = str(_k)
+        if _k and _k not in _rel:
+            _rel.append(_k)
+    for name in _rel:
         vk = _vk_of(name)
         if vk is None:
             continue
@@ -961,7 +992,7 @@ def fast_release_stuck(lp=None, force_mods=True):
         _vk_up(vk)
         fixed.append("vk:%#x" % vk)
     if fixed and lp is not None:
-        log("  ! 发现按键卡住未松开（%s）→ 已补发松开（避免自动按 1 变 Ctrl+1 / 不被游戏识别）" % "+".join(fixed), lp)
+        log("  ! 发现按键卡住未松开（%s）→ 已补发松开（避免按技能变成 Ctrl+键 / 不被游戏识别）" % "+".join(fixed), lp)
     return fixed
 
 
@@ -1082,16 +1113,103 @@ def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0,
     return True
 
 
-def press_one(ch, lp, presses=1, interval_ms=0):
-    """按 1（攻击）：一次调用里每 interval_ms 按一下，连按 presses 次。失败时刷新状态。"""
-    r = ch.key(K_ATTACK, presses=presses, interval_ms=interval_ms)
+def press_skill(ch, lp, key):
+    """按单个技能键（NOCA 兜底，合并直发按键不可用时）：失败刷新状态。"""
+    r = ch.key(str(key))
     if not r.get("ok"):
-        log("  按 1 失败: %s" % str(r)[:80], lp)
+        log("  按 %s 失败: %s" % (key, str(r)[:80]), lp)
         ch.state = None
         ch.refresh()
         time.sleep(0.3)
         return False
     return True
+
+
+def press_key_fast(ch, lp, key, what="按键"):
+    """按单个功能键：直发 keybd_event 优先（毫秒级，不依赖 NOCA，窗口不在前台/映射未知才回退 NOCA）。
+    回血/补 buff 的 F1、1、6、g、Esc 全部走这里，NOCA 动作接口挂掉也能变人形/补 buff。返回是否成功。"""
+    key = str(key)
+    if fast_ready(lp, wait=5) and fast_tap(key, 1, 0, lp=lp):
+        return True
+    r = ch.key(key)
+    if not r.get("ok"):
+        fail_note(ch, r, lp, what + "：按 %s " % key)
+        time.sleep(0.3)
+        return False
+    return True
+
+
+# ---------------- 猎豹输出循环（4 爪击 ×4 → 2 凶猛撕咬 ×1）+ 精灵火 c ----------------
+# 用户要求：猎豹形态不再按 1（宏打不出连击点），直接按技能键 4 爪击 4 次 + 2 凶猛撕咬 1 次循环；
+# 起手按 c 精灵火，然后走循环；战斗中每 40s 补一次精灵火。
+_COMBO = {"i": 0, "need_faerie": True, "last_faerie_ts": 0.0, "last_faerie_try": 0.0, "spell_ts": 0.0}
+
+
+def combo_need_open():
+    """新目标/重新开打：标记起手精灵火，并把连击循环重置回第一下爪击(4)。"""
+    _COMBO["need_faerie"] = True
+    _COMBO["i"] = 0
+
+
+def combo_next_key():
+    """当前该按的技能键：4,4,4,4,2 循环。"""
+    return COMBO_KEYS[_COMBO["i"] % len(COMBO_KEYS)]
+
+
+def combo_advance():
+    """刚按完一个技能 → 轮到循环里的下一个键。"""
+    _COMBO["i"] = (_COMBO["i"] + 1) % len(COMBO_KEYS)
+
+
+def spell_gcd_wait():
+    """刚按过精灵火（法术 GCD 1.5s）后还要等的秒数；没按过/已过 → 0。"""
+    ts = _COMBO.get("spell_ts", 0.0)
+    if ts <= 0.0:
+        return 0.0
+    return max(0.0, ts + (SPELL_GCD_MS + ATTACK_GCD_MARGIN_MS) / 1000.0 - time.time())
+
+
+def faerie_cast(ch, lp=None, reset=False, why="起手"):
+    """按 c 精灵火（直接按键优先、毫秒级；兜底 NOCA）。成功记录时间并占法术 GCD；
+    reset=True（起手新目标）时连击循环重置回爪击(4)。返回是否成功。"""
+    now = time.time()
+    _COMBO["last_faerie_try"] = now
+    ok = False
+    if fast_ready(lp, wait=5) and fast_tap(K_FAERIE, 1, 0, lp=lp):
+        ok = True
+    else:
+        r = ch.key(K_FAERIE)
+        ok = bool(r.get("ok"))
+        if not ok:
+            fail_note(ch, r, lp, "按 %s 精灵火" % K_FAERIE)
+    if ok:
+        now = time.time()
+        _COMBO["last_faerie_ts"] = now
+        _COMBO["spell_ts"] = now
+        _COMBO["need_faerie"] = False
+        if reset:
+            _COMBO["i"] = 0
+        log("  ✦ 按 %s 精灵火（%s）→ 循环 %s（每 %.0fs 补精灵火）" % (
+            K_FAERIE, why, COMBO_DESC, FAERIE_INTERVAL_SEC), lp)
+    return ok
+
+
+def faerie_maybe(ch, lp=None):
+    """需要时按 c 精灵火：新目标起手（need_faerie）或距上次 ≥ FAERIE_INTERVAL_SEC(40s)。
+    返回 True 表示本轮按了精灵火（占法术 GCD，本轮不再按 4/2，等下轮）。"""
+    now = time.time()
+    need_open = bool(_COMBO["need_faerie"])
+    due = _COMBO["last_faerie_ts"] > 0.0 and (now - _COMBO["last_faerie_ts"]) >= FAERIE_INTERVAL_SEC
+    if not need_open and not due:
+        return False
+    if not need_open and (now - _COMBO["last_faerie_ts"]) < 1.2:
+        return False
+    if need_open and (now - _COMBO["last_faerie_ts"]) < 1.2:
+        _COMBO["need_faerie"] = False       # 起手 c 刚按过（拉怪处已按），不重复按
+        return False
+    if (now - _COMBO.get("last_faerie_try", 0.0)) < 1.2:
+        return False                        # 失败后限频重试，避免每轮狂按
+    return faerie_cast(ch, lp, reset=need_open, why="起手" if need_open else "%.0fs 补" % FAERIE_INTERVAL_SEC)
 
 
 try:
@@ -1439,16 +1557,19 @@ def ensure_form(ch, lp, want, tries=6):
                 continue
         # 形态键之前先确保游戏窗口在前台（被别的窗口抢焦点时按键会发不出去）
         ensure_fg(15, lp)
-        r = ch.hotkey(key)
-        if not r.get("ok"):
-            if r.get("error") == "not_foreground":
-                ensure_fg(10, lp)
+        if fast_ready(lp, wait=5) and fast_hotkey(key):
+            pass                              # 直发热键（毫秒级，不依赖 NOCA 动作接口）
+        else:
+            r = ch.hotkey(key)
+            if not r.get("ok"):
+                if r.get("error") == "not_foreground":
+                    ensure_fg(10, lp)
+                    continue
+                log("  %s（%s）失败: %s" % (label, "+".join(key), str(r)[:60]), lp)
+                ch.state = None
+                ch.refresh()
+                time.sleep(0.5)
                 continue
-            log("  %s（%s）失败: %s" % (label, "+".join(key), str(r)[:60]), lp)
-            ch.state = None
-            ch.refresh()
-            time.sleep(0.5)
-            continue
         log("  %s（%s）成功" % (label, "+".join(key)), lp)
         if want == "cat":
             note_cat_form()
@@ -1515,7 +1636,13 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡/离得太远等不算）
         return any(k == "hurt" for _, k, _ in clog_drain())
 
-    hp0 = hp_fraction(im, lp, force=True)
+    if _UI_BG_STARTED:
+        v = _UI_LAST.get("hp")
+        hp0 = float(v) if v is not None else 0.0
+        if hp0 <= 0.02:
+            hp0 = hp_fraction(im, lp, force=True)      # 缓存还没首帧（极少见）
+    else:
+        hp0 = hp_fraction(im, lp, force=True)
     log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
     if attacked():
         HEAL_INTERRUPT_TS = time.time()
@@ -1531,9 +1658,8 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
     if not interrupted:
         ensure_fg(15, lp)
-        r = ch.key(K_SELF)                      # 选自己
-        if not r.get("ok"):
-            fail_note(ch, r, lp, "选自己（%s）" % K_SELF)
+        if not press_key_fast(ch, lp, K_SELF, "选自己（%s）" % K_SELF):   # 选自己（直发，不依赖 NOCA）
+            log("  ! 回血：选自己（%s）失败 → 仍尝试按 %s 回血" % (K_SELF, K_HUMAN_HEAL), lp)
         time.sleep(0.3)
     last = hp0
     stagnant = 0
@@ -1542,9 +1668,11 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
             break
         pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
-        r2 = ch.key(K_HUMAN_HEAL)
-        if not r2.get("ok"):
-            fail_note(ch, r2, lp, "按 %s 回血" % K_HUMAN_HEAL)
+        t_cast = time.time()
+        if not press_key_fast(ch, lp, K_HUMAN_HEAL, "按 %s 回血" % K_HUMAN_HEAL):
+            log("  ! 回血：按 %s 失败 → 本轮跳过" % K_HUMAN_HEAL, lp)
+            time.sleep(0.5)
+            continue
         # 等读条（治疗之触最长 3.5s）+ 生效；拆成小步持续监听战斗记录，被攻击立刻中断，不站着读条挨打
         t_wait = time.time()
         while time.time() - t_wait < 3.7:
@@ -1563,10 +1691,18 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
                 break
         if interrupted:
             break
-        hp = hp_fraction(mn.grab(), lp, force=True)
-        if hp <= 0.02:                    # 偶发读不到 → 再读一次
-            time.sleep(0.35)
+        if _UI_BG_STARTED:
+            # 等后台界面线程刷新出“读条结束/生效之后”的新血量（最多 12s；不抢模型锁、不自己同步发模型请求）
+            hp = ui_wait_hp(t_cast + 3.2, timeout=12.0)
+            if hp is None:
+                log("  回血第 %d 轮：按 %s 后 12s 内界面模型没刷新出新血量 → 继续下一轮（不判定）" % (
+                    i + 1, K_HUMAN_HEAL), lp)
+                continue
+        else:
             hp = hp_fraction(mn.grab(), lp, force=True)
+            if hp <= 0.02:                    # 偶发读不到 → 再读一次
+                time.sleep(0.35)
+                hp = hp_fraction(mn.grab(), lp, force=True)
         log("  回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
         if hp > 0.02 and hp >= target:
             break
@@ -1595,7 +1731,11 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
                 ensure_form(ch, lp, "cat")
         return False
     im = mn.grab()
-    hp = hp_fraction(im, lp, force=True)
+    if _UI_BG_STARTED:
+        v = _UI_LAST.get("hp")
+        hp = float(v) if v is not None else last
+    else:
+        hp = hp_fraction(im, lp, force=True)
     log("  回血结束：HP %.0f%%%s" % (
         hp * 100, ("（已回到 %d%% 以上）" % int(target * 100)) if hp >= target else ("（未到 %d%%）" % int(target * 100))), lp)
     press_escape(ch, lp, "回血后清自己")  # 清掉“自己”这个目标，避免目标框误判
@@ -1655,18 +1795,16 @@ def apply_buffs(ch, lp, due):
             log("  ! 补 buff 需要人形，但变人形失败（当前形态=%s，可能没法力）→ 稍后重试" % f, lp)
             return []
     ensure_fg(15, lp)
-    r = ch.key(K_SELF)                       # 选自己，保证 buff 加到自己身上
-    if not r.get("ok"):
-        fail_note(ch, r, lp, "补 buff 选自己（F1）")
+    if not press_key_fast(ch, lp, K_SELF, "补 buff 选自己（F1）"):   # 选自己，保证 buff 加到自己身上
+        log("  ! 补 buff：选自己（%s）失败 → 仍尝试按键" % K_SELF, lp)
     time.sleep(0.25)
     log("  脱战补常驻 buff：%s" % "、".join("%s(按 %s)" % (b["name"], b["key_resolved"]) for b in due), lp)
     done = []
     for b in due:
         pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
-        r = ch.key(b["key_resolved"])
-        if not r.get("ok"):
-            fail_note(ch, r, lp, "按 buff 键 %s " % b["key_resolved"])
+        if not press_key_fast(ch, lp, b["key_resolved"], "按 buff 键 %s" % b["key_resolved"]):
+            log("  ! 补 buff：按 %s 失败（%s）→ 稍后重试" % (b["key_resolved"], b["name"]), lp)
             continue
         done.append(b)
         time.sleep(1.8)                      # 等公共冷却（瞬发法术 1.5s GCD）结束，避免下一个键按不出来
@@ -2131,6 +2269,7 @@ def main():
     last_lowhp_log = 0.0   # 上次输出“低血量优先打完”日志的时间
     last_form_try = 0.0    # 上次尝试变猎豹形态的时间
     last_cat_wait_log = 0.0  # 上次提示“还不能变猎豹（等回蓝）”的时间
+    last_noca_log = 0.0     # 上次提示“NOCA 动作/状态接口不可用”的时间
     prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
     last_hurt_ts = 0.0     # 最近一次自身掉血时间
     last_hurt_log = 0.0
@@ -2169,10 +2308,12 @@ def main():
             log("游戏窗口长时间不在前台且切不回来，停止", lp)
             break
         if not ch.state:
-            if ch.refresh() is None:
-                log("  NOCA 暂时连不上（截图/状态接口失败），3s 后重试", lp)
-                time.sleep(3.0)
-                continue
+            # 只尝试一次短超时刷新（Chain.refresh 失败后 10s 内不再等）；NOCA 挂了也不阻塞主循环，
+            # 继续用本地截图 + 直发按键做回血/补 buff/打怪（不再等 NOCA 2~3s 往返或 40s 超时重试）。
+            ch.refresh()
+            if not ch.state and time.time() - last_noca_log > 30.0:
+                last_noca_log = time.time()
+                log("  ! NOCA 动作/状态接口暂不可用 → 继续用本地截图 + 直发按键（回血/补 buff/打怪不受影响）", lp)
 
         im = mn.grab()
         if map_open(im):
@@ -2385,7 +2526,7 @@ def main():
         if fast_fight:
             if now - last_fast_log > 15.0:
                 last_fast_log = now
-                log("  ! 检测到战斗状态 → 立即变猎豹 + 按 1 反击（最近在挨打才按 S 后退，最多 %d 步，不等模型）" % COMBAT_BACK_MAX, lp)
+                log("  ! 检测到战斗状态 → 立即变猎豹 + 精灵火/技能循环反击（%s；最近在挨打才按 S 后退，最多 %d 步，不等模型）" % (COMBO_DESC, COMBAT_BACK_MAX), lp)
             if alive:
                 was_fighting = True     # 有活目标才记“在打”（死亡确认/拾取用）；engaged 只由真实战斗信号设置
             transformed = False
@@ -2434,25 +2575,34 @@ def main():
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
-                    log("  ! 战斗中 → 快速 Tab 选最近目标反击（不转向、不等模型）", lp)
+                    combo_need_open()
+                    log("  ! 战斗中 → 快速 Tab 选最近目标反击（不转向、不等模型；起手精灵火 + %s）" % COMBO_DESC, lp)
                     if not fast_ready(lp):
                         time.sleep(0.15)
-            # 按 1 频率 = 技能条 GCD + 80ms：距上次按 1 不足一个 GCD 就等到时间再按（不按空）
-            wait_g = max(last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time(), cat_gcd_wait())
+            # 按键频率 = 技能条 GCD + 80ms：距上次按键不足一个 GCD 就等到时间再按（不按空）
+            wait_g = max(last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time(),
+                         cat_gcd_wait(), spell_gcd_wait())
             if wait_g > 0.01:
                 time.sleep(min(wait_g, 2.0))
+            # 起手/每 40s 补精灵火（c）：本轮按 c 占法术 GCD，下轮再按 4/2
+            if faerie_maybe(ch, lp):
+                last_attack_ts = time.time()
+                time.sleep(0.05)
+                continue
+            atk_key = combo_next_key()
             do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX and hurt_recent \
                 and (now - last_too_far_ts) > 2.0      # 只有真的在挨打才边打边退；太远/黄名怪不还手时绝不后退
             presses += 1
             last_attack_ts = time.time()
-            # 直接键鼠事件：按 1 攻击 +（未命中且未满 3 步时）同时按住 S 后退 COMBAT_BACK_MS
+            # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（未命中且未满 3 步时）同时按住 S 后退
             if fast_ready(lp, wait=5) and fast_attack_step(
-                    K_ATTACK, 1, ATTACK_INTERVAL,
+                    atk_key, 1, ATTACK_INTERVAL,
                     K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0, lp=lp):
+                combo_advance()
                 if do_back:
                     back_steps += 1
-                    log("  ! 战斗中 → 边按 1 边按 S 后退（第 %d/%d 步，不等模型）" % (
-                        back_steps, COMBAT_BACK_MAX), lp)
+                    log("  ! 战斗中 → 边按 %s 边按 S 后退（第 %d/%d 步，不等模型）" % (
+                        atk_key, back_steps, COMBAT_BACK_MAX), lp)
                 time.sleep(0.03)
                 continue
             # 兜底：直接按键不可用（窗口不在前台/按键映射未知）→ 走 NOCA
@@ -2465,8 +2615,9 @@ def main():
                 else:
                     fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.1)
-            if not press_one(ch, lp, 1, 0):
+            if not press_skill(ch, lp, atk_key):
                 continue
+            combo_advance()
             time.sleep(0.2)
             continue
 
@@ -2535,6 +2686,7 @@ def main():
                     log("  ! 目标名模型两次都没读出 → 目标框有血条，先不校验直接打", lp)
             verified = True
             verified_name = nm
+            combo_need_open()       # 新目标：起手精灵火(c)，连击循环从爪击(4)重新开始
             presses = 0
             hit_presses = 0
             approach_n = 0
@@ -2599,22 +2751,20 @@ def main():
                     else:
                         fail_note(ch, kr, lp, "拉怪前变猎豹")
             if forced:
-                log("  ✓ 目标%s（战斗状态已确认，HP≈%d%%）→ 直接按 1 反击（不按 C 拉怪）" % (
-                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100), lp)
+                log("  ✓ 目标%s（战斗状态已确认，HP≈%d%%）→ 起手精灵火(%s) + %s 循环反击" % (
+                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100, K_FAERIE, COMBO_DESC), lp)
             else:
-                log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%）→ 按 C 拉怪并直接按 1 攻击" % (
-                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100), lp)
-                r = ch.key(K_PULL)
-                if not r.get("ok"):
-                    log("  按 C 拉怪失败: %s" % str(r)[:80], lp)
-                    fail_note(ch, r, lp, "按 C 拉怪")
+                log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%）→ 起手按 %s 精灵火，然后 %s 循环攻击" % (
+                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100, K_FAERIE, COMBO_DESC), lp)
+                if not faerie_cast(ch, lp, reset=True, why="起手"):
+                    time.sleep(0.2)
                     continue
                 fresh_pull = True
                 was_fighting = True
-                last_pull_ts = time.time()     # 拉怪后给一个短暂等待窗口；不直接算“已进入战斗”，以实际掉血/打中为准
+                last_pull_ts = time.time()     # 起手精灵火后给一个短暂等待窗口；不直接算“已进入战斗”，以实际掉血/打中为准
             hit_presses = 0
             no_dmg_batches = 0
-            # 不 continue：落入下面 alive 分支，同一轮立即执行攻击批次
+            # 不 continue：落入下面 alive 分支，同一轮立即执行攻击循环（先等精灵火法术 GCD 完再按 4）
 
         # 1) 已确认且活着的目标 → 按 1 攻击；
         #    还没进战斗时：怪在侧面/身后 → 转身正对；够不到 → 靠近；
@@ -2696,17 +2846,26 @@ def main():
                         fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.15)
                 combat_view_tweak(ch, lp, fix_n)
-            w_form = cat_gcd_wait()
+            w_form = max(cat_gcd_wait(), spell_gcd_wait(),
+                         last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time())
             if w_form > 0.05:
-                time.sleep(min(w_form, 2.0))    # 刚变身猎豹要走 1.5s 公共冷却：等冷却结束再按 1，避免第一下按空
-            batch = COMBAT_BACK_PRESSES if backpedal else ATTACK_BATCH
-            presses += batch
-            # 攻击批次同样优先用直接按键（毫秒级，按 GCD+80ms 间隔），不再每个批次等 NOCA 2~3s 往返
-            if not (fast_ready(lp, wait=0) and fast_tap(K_ATTACK, batch, ATTACK_INTERVAL, lp=lp)):
-                if not press_one(ch, lp, batch, ATTACK_INTERVAL):
+                time.sleep(min(w_form, 2.0))    # 刚变身/刚按精灵火/距上次技能不足一个 GCD：等冷却结束再按，避免按空
+            # 起手/每 40s 补精灵火（c）：本轮按 c 占法术 GCD，下轮再按 4/2
+            if faerie_maybe(ch, lp):
+                last_attack_ts = time.time()
+                time.sleep(0.05)
+                continue
+            atk_key = combo_next_key()
+            presses += 1
+            # 直接按键（毫秒级；间隔由上面的 GCD 等待保证），不再等 NOCA 2~3s 往返
+            if fast_ready(lp, wait=0) and fast_tap(atk_key, 1, 0, lp=lp):
+                combo_advance()
+            else:
+                if not press_skill(ch, lp, atk_key):
                     continue
+                combo_advance()
             last_attack_ts = time.time()
-            time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
+            time.sleep(0.25)               # 等画面刷新（按完到渲染完成）
             im2 = mn.grab()
             if not target_alive(im2):       # 只读后台缓存，不再强制等模型
                 continue                    # 目标没了 → 下一轮走死亡/拾取
@@ -2826,8 +2985,8 @@ def main():
                 continue
 
             # 一整批按 1 都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
-            if hit_presses >= 1:
-                if fix_n >= 14 or presses >= 150:
+            if hit_presses >= 2:
+                if fix_n >= 14 or presses >= 450:
                     if combat_lock:
                         log("  连续修正 %d 次目标仍不掉血，但已进入战斗 → 不逃跑/不转向/不换目标，继续按 1 打（第 %d 轮）" % (
                             fix_n, presses), lp)
@@ -2960,6 +3119,7 @@ def main():
             if ok:
                 verified = True
                 verified_name = nm
+                combo_need_open()       # 新选到的目标：起手精灵火(c)，连击循环从爪击(4)重新开始
                 presses = 0
                 hit_presses = 0
                 engaged = False
