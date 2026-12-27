@@ -11,9 +11,10 @@
   3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
        战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
-       红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错；闪躲/招架/格挡/未命中归类为 miss：
+       红字有“受到伤害”/“必须面对目标”报错；闪躲/招架/格挡/未命中归类为 miss：
        不算战斗/不算受伤，但算“技能打到怪”的关联记录），所以统一 OCR 解析文字内容：
-       只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标（已进入战斗/刚进战斗 3s 内例外：不自动往前走）
+       只有“击中/造成伤害”类文字才算战斗（近战够不着/朝向不对时战斗记录里没有任何文字，只有游戏语音提示；
+       距离改用动作条按键数字颜色判断）
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 最近在挨打且怪物还没掉血 → 同时按当前循环技能（4 或 2）+ 按 S 后退（直到怪物掉血为止，不限步数）；
        ③ 44442 循环按了多次但战斗记录连续 CLOG_SILENT_SEC(6s) 没有任何关联记录（也没你击中/未命中/报错，
@@ -24,8 +25,7 @@
        （被打就反击+后退，直到怪物掉血为止，不先补精灵火；不再限“最多 3 步”）；
        拾取/死亡确认等同步流程看到正在掉血立即中断
      - 还没进战斗时：拉怪/开打前必须先变猎豹（人形按 1 是治疗法术，伤害只剩普通攻击）；变不了猫（法力不足）
-       就等回蓝；名字板偏离中心 → 转身正对；战斗记录报“离得太远/超出范围”→ 立刻按住 W 主动走向目标
-       （黄名怪不还手、远处任务怪不会自己过来，只有真在挨打才按 S 后退）；战斗中/起手 c 拉怪后 12s 内不主动往前走
+       就等回蓝；名字板偏离中心 → 转身正对；战斗中/起手 c 拉怪后 12s 内不主动往前走
        （近战怪会自己跑过来）；进入战斗后 COMBAT_NO_FORWARD_SEC(3s) 内也绝不往前走；距离用“选中目标后动作条
        2/4/5/8 按键数字颜色”判断（2/4/5 红=不在近战距离，8 红=精灵火 30 码也够不着/怪离很远；白=在距离内；
        读不到再退回名字板宽度估算）；战斗中够不着又离得远且 HP 低 → 先变人形给自己回血（战斗回血不因挨打断，回完变回猎豹继续打）；
@@ -179,7 +179,6 @@ CLOG_SILENT_SEC = max(2.0, min(15.0, float(cfg.get("combat.clog_silent_sec", 6.0
                                    # 44442 技能按了多次、战斗记录里连续这么久没有任何关联记录（既没你击中/未命中/报错，
                                    # 也没挨打）→ 判定怪在背后/没选中 → 边按技能边按 S 后退
 CLOG_SILENT_MIN_PRESSES = 3        # 至少按过几次 4/2 技能才用上面的静默判定（避免刚起手 OCR 还没跑完就误退）
-APPROACH_STEP_MS = 1200            # 游戏提示“离得太远”时每次主动按住 W 走向目标的时长
 CLOG_CROP_RIGHT = 470              # 战斗记录文字区（左下角）：右边到 x=470
 CLOG_CROP_TOP = 265                # 距窗口底边 265px
 CLOG_CROP_BOTTOM = 140             # 到距底边 140px（避开底部动作条）
@@ -215,12 +214,12 @@ def desk(x, y):
 
 # ---------------- 战斗记录文字解析（OCR） ----------------
 # 战斗记录/聊天框左下角同时混着多种信息，仅靠颜色无法区分（白字既有“你击中X造成163点伤害”也有
-# “获得10点能量/效果消失/X死亡了”；红字既有“受到伤害”也有“你离得太远了/必须面对目标”报错），
+# “获得10点能量/效果消失/X死亡了”；红字有“受到伤害”/“必须面对目标”报错；近战够不着/朝向不对游戏只有语音提示，
+# 战斗记录里没有任何文字——所以不解析“离得太远”，距离用动作条按键数字颜色判断），
 # 所以用本地轻量 OCR（RapidOCR，纯 CPU，依赖装在项目 .pydeps/ 下，见 README）识别文字内容，后台线程持续跑、
 # 主循环只取事件队列绝不阻塞。分类见 classify_log_line：
 #   hurt    怪物击中你（受到伤害）  → 被攻击 = 战斗中
 #   hit     你击中怪物造成伤害       → 自己输出 = 战斗中
-#   too_far 你离得太远了/超出范围    → 不是战斗！说明正对目标但太远 → 主动按住 W 走向目标
 #   facing  必须面对目标             → 不是战斗，转身正对目标
 #   noise   获得能量/效果消失/死亡提示/聊天等 → 忽略，不能作为战斗依据
 _PYDEPS = os.path.join(HERE, ".pydeps")
@@ -234,8 +233,8 @@ _CLOG_STARTED = False
 _CLOG_THREAD = None
 _CLOG_LOG = None
 
-_CLOG_TOO_FAR_PAT = re.compile(r"太远|超出.{0,4}范围|够不着|无法攻击|超出距离|攻击距离")
-# 注意：“目标不在你的视野内”是怪在角色侧后/背后的朝向报错（要转身/调整朝向），不是“离得太远”，归 facing
+# 注意：“目标不在你的视野内”是怪在角色侧后/背后的朝向报错（要转身/调整朝向），归 facing；
+# 不再匹配“离得太远/超出范围”：近战够不着时游戏只播语音，战斗记录里永远不会有这类文字（旧 too_far 分支是死代码）
 _CLOG_FACING_PAT = re.compile(r"面对目标|背对目标|朝向不对|不在你的?前方|不在.{0,4}视野")
 _CLOG_MISS_PAT = re.compile(r"闪躲|躲闪|躲开|招架|格挡|未命中|没有击中|抵抗")
 _CLOG_AURA_PAT = re.compile(r"受到.{0,12}效果的影响")
@@ -250,8 +249,8 @@ def _clog_normalize(s):
 
 
 def classify_log_line(s):
-    """战斗记录一行文字 → hurt / hit / too_far / facing / miss / death / noise
-    （判定顺序：报错→未命中→挨打→输出→死亡→噪音）
+    """战斗记录一行文字 → hurt / hit / facing / miss / death / noise
+    （判定顺序：报错→未命中→挨打→输出→死亡→噪音；近战够不着/朝向不对没有文字记录，不分类）
     miss（闪躲/招架/格挡/未命中/抵抗）不算受到伤害/不算战斗，但它是“技能确实打到怪”的关联记录：
     44442 循环时战斗记录里只要还有 miss/报错/hit/hurt 就说明怪在正面；完全没有任何关联记录 → 怪在背后 → 后退。"""
     t = _clog_normalize(s)
@@ -259,8 +258,6 @@ def classify_log_line(s):
         return "noise"
     if _CLOG_FACING_PAT.search(t):
         return "facing"
-    if _CLOG_TOO_FAR_PAT.search(t):
-        return "too_far"
     if _CLOG_MISS_PAT.search(t):
         return "miss"       # “发起了攻击。你闪躲开了/没有击中你”：没打到，不算受到伤害/不算战斗
     if _CLOG_AURA_PAT.search(t):
@@ -277,7 +274,7 @@ def classify_log_line(s):
 
 
 # 战斗记录里只要出现下面这些分类，都算“和当前战斗/技能有关的记录”（用于“按了 44442 却毫无记录 = 怪在背后”的判定）
-CLOG_RELATED_KINDS = ("hit", "hurt", "too_far", "facing", "miss", "death")
+CLOG_RELATED_KINDS = ("hit", "hurt", "facing", "miss", "death")
 
 
 def _clog_sim(a, b):
@@ -314,7 +311,7 @@ def _clog_engine():
             sys.path.insert(0, _PYDEPS)     # 优先用 .pydeps：系统里若已有残缺同名包（如缺扩展的 pyclipper）不会抢占
         from rapidocr_onnxruntime import RapidOCR
         _CLOG_OCR = RapidOCR()
-        log("  战斗记录文字解析就绪：RapidOCR（识别“你击中X造成N点伤害/受到伤害/离得太远”等文字，Python %s）" % (
+        log("  战斗记录文字解析就绪：RapidOCR（识别“你击中X造成N点伤害/受到伤害”等文字，Python %s）" % (
             sys.version.split()[0]), _CLOG_LOG)
     except Exception as e:
         _CLOG_OCR = None
@@ -376,19 +373,19 @@ def _clog_ocr_lines(im):
 
 def clog_events_for(prev, lines):
     """一次 OCR 结果 → 本次要上报的事件 [(kind, line)]：
-    - 只看新出现的行（clog_new_lines），提取 hurt/hit/too_far/facing；
-    - “离得太远/必须面对目标”报错重复按 1 会反复出现同一行（底部文字一直不变，按行 diff 看不出来）：
-      只要底部最新一行仍是这类报错，每轮 OCR 都再报一次（主循环限频走向目标/转身），否则走一步就断。"""
+    - 只看新出现的行（clog_new_lines），提取 hurt/hit/facing；
+    - “必须面对目标”报错重复按技能会反复出现同一行（底部文字一直不变，按行 diff 看不出来）：
+      只要底部最新一行仍是这类报错，每轮 OCR 都再报一次（主循环限频转身），否则走一步就断。"""
     if prev is None:
         return []              # 首帧只建立基线，不把窗口里原本就有的旧文字当成新事件
     events = []
     for ln in clog_new_lines(prev, lines):
         k = classify_log_line(ln)
-        if k in ("hurt", "hit", "too_far", "facing"):
+        if k in ("hurt", "hit", "facing"):
             events.append((k, ln))
     if lines:
         k_bottom = classify_log_line(lines[-1])
-        if k_bottom in ("too_far", "facing") and not any(k == k_bottom for k, _ in events):
+        if k_bottom == "facing" and not any(k == "facing" for k, _ in events):
             events.append((k_bottom, lines[-1]))
     return events
 
@@ -451,7 +448,7 @@ def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
     - 自身最近 COMBAT_LOG_REFRESH_SEC(2s) 内还在掉血（last_hurt_ts）→ 仍在挨打 = 战斗中（主依据）；
     - 最近 2s 内自己还打中过目标（last_hit_ts）→ 仍在输出 = 战斗中；
     - 战斗记录文字解析出“造成伤害”类文字（last_log_ts：怪物击中你 / 你击中怪物造成伤害）→ 战斗中；
-      “获得能量/效果消失/X死亡了/离得太远/面对目标报错/聊天”已按文字内容过滤，不会刷新 last_log_ts。
+      “获得能量/效果消失/X死亡了/面对目标报错/聊天”已按文字内容过滤，不会刷新 last_log_ts。
     HP 停止下降 2s 即视为脱战，不看血满不满。"""
     if last_hurt_ts > 0.0 and (now - last_hurt_ts) < COMBAT_LOG_REFRESH_SEC:
         return True
@@ -1774,12 +1771,11 @@ def mob_losing_hp(now, last_drop_ts, hold=None):
     return last_drop_ts > 0.0 and (now - last_drop_ts) < hold
 
 
-def back_until_hit(now, last_hurt_ts, last_drop_ts, last_too_far_ts=None, hurt_window=None):
+def back_until_hit(now, last_hurt_ts, last_drop_ts, hurt_window=None):
     """被打之后这一轮要不要边反击边按 S 后退（直到怪物掉血为止，不再限“最多 3 步”）：
       - 最近 hurt_window(COMBAT_BACK_LATCH_SEC=10s) 没挨过打 → 不退（怪不打我们了/脱战了，别越退越远）；
         用 10s 而不是 3s：掉血/战斗记录信号间隔就有 4~8s（血条每掉 1% 才报一次），3s 窗口会退一两步就断掉；
-      - 怪物刚掉过血（mob_losing_hp）→ 已经打到怪了 → 停止后退，原地按技能打；
-      - 游戏刚报“离得太远” → 不退（说明怪在远处够不着，越退越远）。
+      - 怪物刚掉过血（mob_losing_hp）→ 已经打到怪了 → 停止后退，原地按技能打。
     之前用 `not hit_ok` / `back_steps < 3`：一场长时间打不中（被恐惧/怪在背后）的战斗退 3 步后就再也不退，
     而且 hit_ok 一旦置 True 只要还挨打就不会被清 → 被怪一直从背后打也不按 S。"""
     hurt_window = COMBAT_BACK_LATCH_SEC if hurt_window is None else hurt_window
@@ -1787,14 +1783,12 @@ def back_until_hit(now, last_hurt_ts, last_drop_ts, last_too_far_ts=None, hurt_w
         return False
     if mob_losing_hp(now, last_drop_ts):
         return False
-    if last_too_far_ts and last_too_far_ts > 0.0 and (now - last_too_far_ts) <= 2.0:
-        return False
     return True
 
 
 def clog_silent_back(now, silent_since, presses):
     """44442 循环时战斗记录里一直没有任何关联记录 → 判定怪在屁股后面打你 → 边按技能边按 S 后退：
-      - silent_since：本轮连续按 4/2、且战斗记录没有任何关联记录（你击中/未命中/太远/需要面对/受到伤害/死亡）的起点；
+      - silent_since：本轮连续按 4/2、且战斗记录没有任何关联记录（你击中/未命中/需要面对/受到伤害/死亡）的起点；
         任何一条关联记录出现、或目标掉血、换目标/击杀 → 调用方把 silent_since 清 0；
       - 按过至少 CLOG_SILENT_MIN_PRESSES(3) 次技能、且静默超过 CLOG_SILENT_SEC(6s) 才退（OCR 有 1.5~3s 延迟，
         太短会误退）；之后每个技能周期都会继续边打边退，直到战斗记录重新出现（怪转到正面）或目标掉血。"""
@@ -2020,7 +2014,7 @@ def human_self_care(ch, lp, heal_target=None, max_rounds=6, buffs=None, buff_gcd
     pausectl.wait_if_paused(lp, log)
 
     def attacked():
-        # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡/离得太远等不算）
+        # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡等不算）
         return any(k == "hurt" for _, k, _ in clog_drain())
 
     hp0 = 0.0
@@ -2707,7 +2701,7 @@ def main():
     except Exception as e:
         log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
     ui_reader_start(lp)
-    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/太远/面向事件）
+    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/面向事件）
 
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
@@ -2765,11 +2759,8 @@ def main():
     last_hurt_log = 0.0
     last_log_ts = 0.0      # 最近一次从战斗记录文字解析出“造成伤害”类文字（怪物击中你/你击中怪物）的时间
     last_log_log = 0.0     # 上次输出“战斗记录文字”日志的时间
-    last_too_far_ts = 0.0  # 最近一次战斗记录出现“离得太远/超出范围”报错的时间（→ 按住 W 走向目标）
-    last_too_far_ev_ts = 0.0  # 最近一次真的收到“离得太远”报错的时间（处理后会清 last_too_far_ts，这份不清：用于压制按 S 后退）
     last_facing_ts = 0.0   # 最近一次战斗记录出现“必须面对目标”报错的时间（→ 转身正对）
-    last_approach_ts = 0.0 # 上次执行“走向目标/转身面对”的时间（限频，避免连续动作）
-    approach_streak = 0    # 连续“离得太远→主动走向目标”的次数（多次仍太远 → 可能被地形挡住，暂停自动靠近）
+    last_approach_ts = 0.0 # 上次执行“转身面对”的时间（限频，避免连续动作）
     fight_t0 = 0.0         # 首次打中目标（目标掉血）的时间；“打不过”计时从真正造成伤害开始
     fight_hp0 = None       # 首次打中目标时的自身血量
     fight_thp0 = None      # 首次打中目标时的目标血量
@@ -2843,10 +2834,10 @@ def main():
             fast_release_stuck(lp)
         # 战斗记录文字事件（后台 OCR 线程逐行识别并按文字内容分类，见 classify_log_line）：
         #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
-        #   红字“你离得太远了/必须面对目标”也不算战斗，分别触发走向目标/转身）。
+        #   红字“必须面对目标”也不算战斗，触发转身；近战够不着/朝向不对没有文字记录，只有游戏语音）。
         for _ts_ev, kind, ln in clog_drain():
             if kind in CLOG_RELATED_KINDS:
-                # 战斗记录里有和当前打架相关的记录（打中/被击中/太远/需要面对/未命中/死亡）→ 说明技能/战斗还在被记录，
+                # 战斗记录里有和当前打架相关的记录（打中/被击中/需要面对/未命中/死亡）→ 说明技能/战斗还在被记录，
                 # 重置“按了 44442 却没有任何关联记录”的静默计时（怪不在背后）
                 silent_since = 0.0
                 silent_presses = 0
@@ -2863,7 +2854,6 @@ def main():
                 was_hit = hit_ok
                 hit_ok = True
                 engaged = True
-                approach_streak = 0
                 last_our_hit_ts = max(last_our_hit_ts, now)
                 last_log_ts = max(last_log_ts, now)
                 last_drop_ts = max(last_drop_ts, now)
@@ -2871,12 +2861,6 @@ def main():
                 if (not was_hit) or (now - last_log_log > 10.0):
                     last_log_log = now
                     log("  ✓ 战斗记录：你击中目标（%s）→ 已在输出" % ln[:36], lp)
-            elif kind == "too_far":
-                last_too_far_ts = now
-                last_too_far_ev_ts = now
-                if now - last_log_log > 6.0:
-                    last_log_log = now
-                    log("  ! 战斗记录：离得太远（%s）→ 主动走向目标" % ln[:36], lp)
             elif kind == "facing":
                 last_facing_ts = now
                 if now - last_log_log > 6.0:
@@ -2950,7 +2934,7 @@ def main():
             back_steps = 0
         # 已进入战斗（自己掉血 / 打中目标 / 已命中过）→ 之后严禁任何转向动作（转身正对/转身找目标/转圈）：
         # 朝向一律靠按 S 后退调整（已在边按 1 边退）。只选到目标 / 按 C 拉怪 / 怪还在远处走过来时不算战斗，
-        # 此时允许转身正对并按住 W 接近目标（否则会一直原地“太远”甚至按 S 越退越远）。
+        # 此时允许转身正对并按住 W 接近目标（否则会一直原地够不着甚至按 S 越退越远）。
         combat_lock = bool(in_fight_now)
         # 最近 COMBAT_RECENT_SEC(10s) 挨过打也算“战斗中”：挨打信号（界面血量/战斗记录）间隔 4~8s，
         # 2s/4s 战斗窗口会一闪一闪的；不稳定的 combat_lock 会让“不转向/不往前走/边打边退”在空档里断掉
@@ -2960,39 +2944,6 @@ def main():
         was_in_fight = in_fight_now
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
-
-        # 游戏报错“你离得太远了/超出范围”（按 1/C 时目标在射程外，黄名怪/远处任务怪不会自己走过来）：
-        # 说明朝向没问题、只差距离 → 立刻按住 W 主动走向目标，绝不按 S 后退（越退越远）。
-        # 例外：已进入战斗/刚进战斗 COMBAT_NO_FORWARD_SEC 内 → 绝不自动往前走（够不着先变人形回血，确认远程怪才小步靠近）。
-        if alive and last_too_far_ts > 0.0 and (now - last_too_far_ts) < 3.0 \
-                and (now - last_approach_ts) > 0.8 \
-                and (last_our_hit_ts <= 0.0 or (now - last_our_hit_ts) > 3.0):
-            last_approach_ts = now
-            last_too_far_ts = 0.0          # 处理掉本次报错；还在射程外会再次报错再来走
-            if recently_in_combat(now, combat_lock, last_hurt_ts) or no_forward_window(now, combat_enter_ts):
-                # 已在战斗中（或刚进战斗 3s 内）报“离得太远”：不自动往前走 —— 先变人形回血，确认是远程怪够不着才小步靠近
-                log("  ! 战斗记录：离得太远，但已进入战斗（或刚进战斗 %.0fs 内）→ 不自动往前走（够不着先变人形回血，确认远程怪够不着才小步靠近）" % (
-                    COMBAT_NO_FORWARD_SEC), lp)
-                approach_streak = 0
-            elif approach_streak >= 8:
-                approach_streak = 0
-                log("  ! 连续走向目标多次仍报“离得太远”（可能被地形/墙挡住）→ 暂停自动靠近，交给正常靠近/转向", lp)
-            else:
-                approach_streak += 1
-                ms = APPROACH_STEP_MS
-                ok_step = False
-                if fast_ready(lp, wait=5) and fast_hold(K_FORWARD, ms):
-                    ok_step = True
-                else:
-                    r = ch.hold(K_FORWARD, ms)
-                    ok_step = bool(r.get("ok"))
-                    if not ok_step:
-                        fail_note(ch, r, lp, "走向目标：按 W ")
-                if ok_step:
-                    log("  ! 离得太远 → 主动按住 W 走向目标（%dms，目标HP %d%%，第 %d 步）" % (
-                        ms, (t_hp_ui or 0.0) * 100, approach_streak), lp)
-                    time.sleep(0.15)
-                    continue
 
         # 游戏报错“必须面对目标/目标不在你的视野内”：目标在侧面/背后 → 转身正对（有名字板用名字板；没有就原地转约 180°）。
         # 已进入战斗/正在挨打（combat_lock）时不自动转身：战斗中全程不转向，缺朝向靠“边按技能边按 S 后退”调整
@@ -3159,7 +3110,7 @@ def main():
             # **直到怪物掉血 / 战斗记录重新出现关联记录为止**（不限步数）；
             # 目标一掉血（mob_losing_hp）立刻停止后退；之后若又一直挨打且怪不掉血 → 继续边打边退
             clog_back = clog_silent_back(time.time(), silent_since, silent_presses)
-            do_back = back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts) or clog_back
+            do_back = back_until_hit(time.time(), last_hurt_ts, last_drop_ts) or clog_back
             if silent_since <= 0.0:
                 silent_since = time.time()
             silent_presses += 1
@@ -3268,7 +3219,6 @@ def main():
             presses = 0
             hit_presses = 0
             approach_n = 0
-            approach_streak = 0
             fix_n = 0
             face_streak = 0
             engaged = False
@@ -3414,7 +3364,7 @@ def main():
             # 怪一掉血/记录一出现立刻停止后退原地打；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
             clog_back = clog_silent_back(time.time(), silent_since, silent_presses)
             backpedal = clog_back or (
-                back_until_hit(time.time(), last_hurt_ts, last_drop_ts, last_too_far_ev_ts)
+                back_until_hit(time.time(), last_hurt_ts, last_drop_ts)
                 and (not fresh_pull) and (not pull_grace) and (not just_formed))
             back_why = ("44442 循环但战斗记录没有任何关联记录 → 怪在背后/没选中，按 S 后退" if clog_back
                         else "挨打且怪还没掉血，按 S 后退到目标掉血")
