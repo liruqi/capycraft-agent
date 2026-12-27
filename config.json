@@ -18,6 +18,13 @@
     "process": "Wow.exe"
   },
 
+  "chat": {
+    "_comment": "聊天框“战斗记录”tab：farm.py 启动后与暂停恢复后自动点一次（用户接管时可能切到综合/团队 tab）。坐标为窗口客户区像素，按 1243x1025 校准；换 UI 布局/分辨率时改这里。auto_select_combat_log=false 可关闭",
+    "auto_select_combat_log": true,
+    "combat_log_tab_x": 122,
+    "combat_log_tab_y": 752
+  },
+
   "combat": {
     "_comment": "猎豹输出循环：按 4(爪击)×4 → 2(凶猛撕咬)×1 循环，不再按 1；起手按 c(精灵火)，之后每 faerie_interval_sec(40s) 补一次。技能连按间隔 = attack_gcd_ms + gcd_margin_ms；猎豹技能 GCD 1000ms、精灵火/人形法术 GCD 1500ms；key_hold_ms=每次按下保持时长（旧客户端按帧采样，太短会丢键）；form_gcd_ms=变猎豹触发的公共冷却（1.5s）",
     "attack_gcd_ms": 1000,

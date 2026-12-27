@@ -32,12 +32,12 @@
        只有持续掉血 + 目标名字板很窄 + 一直打不中 → 疑似远程怪才小步靠近；没伤害 → reengage（转身/转圈找，等待期内不往前）
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
-  6) 回血：必须已脱战（主要看是否还在持续掉血：最近 2s 没掉血；启动后观察 2s）且 HP < 90% →
-     变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
-     → F1 选自己 → 人形态按 1（治疗法术）→ 等读条期间持续监听战斗记录，被攻击立刻中断并变回猎豹反击
-     → Esc 清目标 → 变回猎豹形态（脱战前绝不切人形回血）
-  6.5) 常驻 buff：脱战空档（不在战斗/不欠拾取；目标框残留目标也不挡）按 config.json 的 buffs.list 到期补
-     （德鲁伊：野性印记 6、荆棘术 g：先变人形（和回血一样需要人形）→ F1 选自己 → 按键 → Esc → 变回猎豹；预留其他职业）
+  6) 回血 + 常驻 buff 合并成同一次“人形态会话”（human_self_care）：脱战后 HP < 90% 或 buff 到期时，
+     只变一次人形 → F1 选自己 → 人形态按 1 回血（等读条期间持续监听战斗记录，被攻击立刻中断并变回猎豹反击）
+     → 同一次人形态里顺带按完到期 buff（德鲁伊：野性印记 6、荆棘术 g；每个等 1.8s GCD；预留其他职业）
+     → Esc 清目标 → 只变回一次猎豹（不再“回血变回猫 → 下一轮补 buff 又变人形”来回变身）。
+     回血必须已脱战（最近 2s 没掉血；启动后观察 2s）；脱战前绝不切人形回血；buff 要求不欠拾取。
+     启动/暂停恢复后自动点开聊天框“战斗记录”tab（用户接管时可能切到综合/团队 tab，OCR 只认战斗记录）。
   7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
   8) 整圈都没怪：
      - 配置了任务/目标怪（--quest / --quest-id / --mob / --config）→ 从 pfQuest / pfQuest-turtle 数据库
@@ -186,6 +186,9 @@ CLOG_CROP_BOTTOM = 140             # 到距底边 140px（避开底部动作条�
 CLOG_POLL_SEC = 0.4                # OCR 一轮约 1.5~2.5s，跑完歇这么久再来
 CLOG_OCR_MIN_SCORE = 0.45          # OCR 置信度低于此的框丢弃
 CLOG_LINE_SIM = 0.62               # 相邻两次 OCR 同一行的相似度阈值（容忍少量识别误差）
+CHAT_AUTO_SELECT = bool(cfg.get("chat.auto_select_combat_log", True))
+CHAT_TAB_X = int(cfg.get("chat.combat_log_tab_x", 122))   # 聊天框“战斗记录”tab 中心（客户区坐标；1243x1025 校准）
+CHAT_TAB_Y = int(cfg.get("chat.combat_log_tab_y", 752))   # 用户接管游戏时可能切到综合/团队 tab → 启动/暂停恢复后自动点回来
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
@@ -760,6 +763,49 @@ def ensure_target_for_c(ch, lp, why="按 c 精灵火"):
     return False
 
 
+def click_client(ch, x, y, lp=None):
+    """在游戏客户区 (x, y) 处左键单击（切聊天框 tab 等纯界面操作）：直接鼠标事件（SetCursorPos + mouse_event，
+    毫秒级，不依赖 NOCA）优先；窗口不在前台/直发失败时回退 NOCA /mouse/click。返回是否成功。"""
+    dx, dy = desk(x, y)
+    try:
+        if noca.foreground()[0] == HWND:
+            _user32.SetCursorPos(int(dx), int(dy))
+            time.sleep(0.05)
+            _user32.mouse_event(0x0002, 0, 0, 0, 0)      # MOUSEEVENTF_LEFTDOWN
+            time.sleep(0.06)
+            _user32.mouse_event(0x0004, 0, 0, 0, 0)      # MOUSEEVENTF_LEFTUP
+            return True
+    except Exception as e:
+        if lp:
+            log("  ! 直发鼠标左键 (%d,%d) 失败: %s → 回退 NOCA" % (x, y, str(e)[:50]), lp)
+    try:
+        return left_click(ch, dx, dy)
+    except Exception:
+        return False
+
+
+def select_combat_log_tab(ch, lp=None, why="启动后"):
+    """自动点开聊天框的“战斗记录”tab：用户接管游戏时可能切到“综合/团队”等别的 tab，
+    而战斗记录 OCR 只认“战斗记录”里的文字。窗口切到前台后左键单击一次（坐标见 config.json chat.*）。"""
+    if not CHAT_AUTO_SELECT:
+        return False
+    if not ensure_fg(10, lp):
+        if lp:
+            log("  ! 游戏窗口切不到前台 → 先不切聊天 tab", lp)
+        return False
+    if lp and (VW, VH) != (1243, 1025):
+        log("  ! 聊天 tab 坐标按 1243x1025 校准，当前客户区 %dx%d → 若没切到“战斗记录”请改 config.json chat.combat_log_tab_x/y" % (
+            VW, VH), lp)
+    ok = click_client(ch, CHAT_TAB_X, CHAT_TAB_Y, lp)
+    if lp:
+        if ok:
+            log("  ✓ %s自动点开“战斗记录”聊天 tab（客户区 %d,%d）" % (why, CHAT_TAB_X, CHAT_TAB_Y), lp)
+        else:
+            log("  ! %s点击“战斗记录”聊天 tab (%d,%d) 失败（可改 config.json chat.combat_log_tab_x/y）" % (
+                why, CHAT_TAB_X, CHAT_TAB_Y), lp)
+    return ok
+
+
 def bar_text_count(im):
     return nv.bar_text_count(im)
 
@@ -1074,6 +1120,11 @@ def fast_ready(lp=None, wait=0):
 # keybd_event 参数类型 + 扫描码：keybd_event 传扫描码 0 时部分旧客户端（1.12）会漏认按下/松开；
 # 按住时长也要够（1.12 客户端按帧采样，30ms 太短常整下丢失，表现为“自动按 1 放不出技能、攒不上连击点”）。
 _user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ulong, ctypes.c_void_p]
+try:
+    _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    _user32.mouse_event.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+except Exception:
+    pass
 try:
     _user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
     _user32.MapVirtualKeyW.restype = ctypes.c_uint
@@ -1954,103 +2005,126 @@ def ensure_cat_ready(ch, lp, tries=2):
     return form_of(mn.grab()) == "cat"
 
 
-def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
-    """回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
-    直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量。
-    读条期间持续检测战斗记录文字里的“受到伤害”事件/自身血量下降：一旦被攻击立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。"""
+def human_self_care(ch, lp, heal_target=None, max_rounds=6, buffs=None, buff_gcd_sec=1.8):
+    """同一个“人形态会话”里一次做完：回血 + 补到期常驻 buff —— 只变一次人形、只变回一次猎豹，不来回变身。
+    heal_target=None（或 <=0）表示这次只补 buff 不回血；buffs 为空表示只回血（等同旧 heal_self 行为）。
+    回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；直到 HP≥target、或持续没效果/被攻击打断；
+    读条期间持续检测战斗记录里的“受到伤害”事件/自身血量下降：一旦被攻击立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。
+    没被打断时在同一个形态里顺带按完 buffs（每个等 1.8s 公共冷却）→ Esc 清目标 → 只变回一次猎豹。
+    返回 (heal_ok, done_buffs)：heal_ok=是否达到目标血量（只补 buff 时恒 False）；done_buffs=实际按过键的 buff 列表。"""
     global HEAL_INTERRUPT_TS
-    im = mn.grab()
+    buffs = list(buffs or [])
+    do_heal = (heal_target is not None) and float(heal_target) > 0.0
+    if (not do_heal) and (not buffs):
+        return False, []
+    pausectl.wait_if_paused(lp, log)
 
     def attacked():
         # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡/离得太远等不算）
         return any(k == "hurt" for _, k, _ in clog_drain())
 
-    if _UI_BG_STARTED:
-        v = _UI_LAST.get("hp")
-        hp0 = float(v) if v is not None else 0.0
-        if hp0 <= 0.02:
-            hp0 = hp_fraction(im, lp, force=True)      # 缓存还没首帧（极少见）
+    hp0 = 0.0
+    if do_heal:
+        im = mn.grab()          # 只补 buff 时不需要截图（ensure_form 自己会截）
+        if _UI_BG_STARTED:
+            v = _UI_LAST.get("hp")
+            hp0 = float(v) if v is not None else 0.0
+            if hp0 <= 0.02:
+                hp0 = hp_fraction(im, lp, force=True)      # 缓存还没首帧（极少见）
+        else:
+            hp0 = hp_fraction(im, lp, force=True)
+        log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血%s" % (
+            hp0 * 100, form_of(im), K_HUMAN_HEAL,
+            ("，同一次人形态里顺带补 buff：%s" % "、".join(
+                "%s(按 %s)" % (b["name"], b["key_resolved"]) for b in buffs)) if buffs else ""), lp)
+        if attacked():
+            HEAL_INTERRUPT_TS = time.time()
+            log("  ! 回血前战斗记录出现受到伤害文字（正在战斗/挨打）→ 不变人形，立即反击", lp)
+            return False, []
     else:
-        hp0 = hp_fraction(im, lp, force=True)
-    log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
-    if attacked():
-        HEAL_INTERRUPT_TS = time.time()
-        log("  ! 回血前战斗记录出现受到伤害文字（正在战斗/挨打）→ 不变人形，立即反击", lp)
-        return False
-    if ensure_form(ch, lp, "humanoid") != "humanoid":
-        log("  ! 变人形失败 → 本次不回血", lp)
-        return False
+        log("  脱战补常驻 buff（切一次人形一起做完）：%s" % "、".join(
+            "%s(按 %s)" % (b["name"], b["key_resolved"]) for b in buffs), lp)
+    f0 = ensure_form(ch, lp, "humanoid")
+    if f0 != "humanoid":
+        if do_heal and buffs:
+            log("  ! 变人形失败（当前形态=%s，可能没法力）→ 本次不回血也不补 buff" % f0, lp)
+        elif do_heal:
+            log("  ! 变人形失败（当前形态=%s，可能没法力）→ 本次不回血" % f0, lp)
+        else:
+            log("  ! 补 buff 需要人形，但变人形失败（当前形态=%s，可能没法力）→ 稍后重试" % f0, lp)
+        return False, []
     interrupted = False
-    if attacked():
+    if do_heal and attacked():
         interrupted = True
         HEAL_INTERRUPT_TS = time.time()
         log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
     if not interrupted:
         ensure_fg(15, lp)
         if not press_key_fast(ch, lp, K_SELF, "选自己（%s）" % K_SELF):   # 选自己（直发，不依赖 NOCA）
-            log("  ! 回血：选自己（%s）失败 → 仍尝试按 %s 回血" % (K_SELF, K_HUMAN_HEAL), lp)
+            log("  ! 选自己（%s）失败 → 仍尝试按键" % K_SELF, lp)
         time.sleep(0.3)
     last = hp0
     stagnant = 0
-    for i in range(max_rounds):
-        if interrupted:
-            break
-        pausectl.wait_if_paused(lp, log)
-        ensure_fg(10, lp)
-        t_cast = time.time()
-        if not press_key_fast(ch, lp, K_HUMAN_HEAL, "按 %s 回血" % K_HUMAN_HEAL):
-            log("  ! 回血：按 %s 失败 → 本轮跳过" % K_HUMAN_HEAL, lp)
-            time.sleep(0.5)
-            continue
-        # 等读条（治疗之触最长 3.5s）+ 生效；拆成小步持续监听战斗记录，被攻击立刻中断，不站着读条挨打
-        t_wait = time.time()
-        while time.time() - t_wait < 3.7:
-            time.sleep(0.2)
-            if attacked():
-                interrupted = True
-                HEAL_INTERRUPT_TS = time.time()
-                log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+    if do_heal and not interrupted:
+        for i in range(max_rounds):
+            if interrupted:
                 break
-            hp_c = _UI_LAST.get("hp") if _UI_BG_STARTED else None   # 后台线程缓存的新血量：读条期间掉血也是被攻击
-            if hp_c is not None and 0.02 < hp_c < hp0 - 0.03:
-                interrupted = True
-                HEAL_INTERRUPT_TS = time.time()
-                log("  ! 回血期间血量下降 %.0f%% → %.0f%%（遭到攻击）→ 立即中断回血、变回猎豹反击" % (
-                    hp0 * 100, hp_c * 100), lp)
-                break
-        if interrupted:
-            break
-        if _UI_BG_STARTED:
-            # 等后台界面线程刷新出“读条结束/生效之后”的新血量（最多 12s；不抢模型锁、不自己同步发模型请求）
-            hp = ui_wait_hp(t_cast + 3.2, timeout=12.0)
-            if hp is None:
-                log("  回血第 %d 轮：按 %s 后 12s 内界面模型没刷新出新血量 → 继续下一轮（不判定）" % (
-                    i + 1, K_HUMAN_HEAL), lp)
+            pausectl.wait_if_paused(lp, log)
+            ensure_fg(10, lp)
+            t_cast = time.time()
+            if not press_key_fast(ch, lp, K_HUMAN_HEAL, "按 %s 回血" % K_HUMAN_HEAL):
+                log("  ! 回血：按 %s 失败 → 本轮跳过" % K_HUMAN_HEAL, lp)
+                time.sleep(0.5)
                 continue
-        else:
-            hp = hp_fraction(mn.grab(), lp, force=True)
-            if hp <= 0.02:                    # 偶发读不到 → 再读一次
-                time.sleep(0.35)
-                hp = hp_fraction(mn.grab(), lp, force=True)
-        log("  回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
-        if hp > 0.02 and hp >= target:
-            break
-        if hp > 0.02 and hp < last - 0.05:
-            HEAL_INTERRUPT_TS = time.time()
-            log("  ! 回血期间血量反而下降（遭到攻击）→ 停止回血", lp)
-            interrupted = True
-            break
-        if hp > 0.02 and hp <= last + 0.01:
-            stagnant += 1
-            if stagnant >= 2:
-                log("  ! 连续按 %s 血量没有变化 → 停止回血" % K_HUMAN_HEAL, lp)
+            # 等读条（治疗之触最长 3.5s）+ 生效；拆成小步持续监听战斗记录，被攻击立刻中断，不站着读条挨打
+            t_wait = time.time()
+            while time.time() - t_wait < 3.7:
+                time.sleep(0.2)
+                if attacked():
+                    interrupted = True
+                    HEAL_INTERRUPT_TS = time.time()
+                    log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+                    break
+                hp_c = _UI_LAST.get("hp") if _UI_BG_STARTED else None   # 后台线程缓存的新血量：读条期间掉血也是被攻击
+                if hp_c is not None and 0.02 < hp_c < hp0 - 0.03:
+                    interrupted = True
+                    HEAL_INTERRUPT_TS = time.time()
+                    log("  ! 回血期间血量下降 %.0f%% → %.0f%%（遭到攻击）→ 立即中断回血、变回猎豹反击" % (
+                        hp0 * 100, hp_c * 100), lp)
+                    break
+            if interrupted:
                 break
-        else:
-            stagnant = 0
-        if hp > 0.02:
-            last = hp
+            if _UI_BG_STARTED:
+                # 等后台界面线程刷新出“读条结束/生效之后”的新血量（最多 12s；不抢模型锁、不自己同步发模型请求）
+                hp = ui_wait_hp(t_cast + 3.2, timeout=12.0)
+                if hp is None:
+                    log("  回血第 %d 轮：按 %s 后 12s 内界面模型没刷新出新血量 → 继续下一轮（不判定）" % (
+                        i + 1, K_HUMAN_HEAL), lp)
+                    continue
+            else:
+                hp = hp_fraction(mn.grab(), lp, force=True)
+                if hp <= 0.02:                    # 偶发读不到 → 再读一次
+                    time.sleep(0.35)
+                    hp = hp_fraction(mn.grab(), lp, force=True)
+            log("  回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
+            if hp > 0.02 and hp >= heal_target:
+                break
+            if hp > 0.02 and hp < last - 0.05:
+                HEAL_INTERRUPT_TS = time.time()
+                log("  ! 回血期间血量反而下降（遭到攻击）→ 停止回血", lp)
+                interrupted = True
+                break
+            if hp > 0.02 and hp <= last + 0.01:
+                stagnant += 1
+                if stagnant >= 2:
+                    log("  ! 连续按 %s 血量没有变化 → 停止回血" % K_HUMAN_HEAL, lp)
+                    break
+            else:
+                stagnant = 0
+            if hp > 0.02:
+                last = hp
     if interrupted:
-        # 被打断：不耽误时间按 Esc（慢），立即直接变回猎豹，让主循环马上进入战斗反击
+        # 被打断：不耽误时间按 Esc（慢），立即直接变回猎豹，让主循环马上进入战斗反击（本次也不再补 buff）
         f_now = form_of(mn.grab())
         if f_now in ("humanoid", "bear"):
             if fast_ready(lp, wait=5) and fast_hotkey(FORM_KEYS["cat"]):
@@ -2058,21 +2132,47 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
                 log("  ! 回血被打断 → 立即变回猎豹（不等 NOCA）", lp)
             else:
                 ensure_form(ch, lp, "cat")
-        return False
-    im = mn.grab()
-    if _UI_BG_STARTED:
-        v = _UI_LAST.get("hp")
-        hp = float(v) if v is not None else last
-    else:
-        hp = hp_fraction(im, lp, force=True)
-    log("  回血结束：HP %.0f%%%s" % (
-        hp * 100, ("（已回到 %d%% 以上）" % int(target * 100)) if hp >= target else ("（未到 %d%%）" % int(target * 100))), lp)
-    press_escape(ch, lp, "回血后清自己")  # 清掉“自己”这个目标，避免目标框误判
+        return False, []
+    hp = None
+    if do_heal:
+        im = mn.grab()
+        if _UI_BG_STARTED:
+            v = _UI_LAST.get("hp")
+            hp = float(v) if v is not None else last
+        else:
+            hp = hp_fraction(im, lp, force=True)
+        log("  回血结束：HP %.0f%%%s" % (
+            hp * 100, ("（已回到 %d%% 以上）" % int(heal_target * 100)) if hp >= heal_target
+            else ("（未到 %d%%）" % int(heal_target * 100))), lp)
+    done = []
+    if buffs:
+        # 已经在人形态、自己也是选中目标（F1 选过）：直接按键补 buff，不再来回变身
+        log("  人形态里顺带补常驻 buff：%s" % "、".join(
+            "%s(按 %s)" % (b["name"], b["key_resolved"]) for b in buffs), lp)
+        for b in buffs:
+            pausectl.wait_if_paused(lp, log)
+            ensure_fg(10, lp)
+            if not press_key_fast(ch, lp, b["key_resolved"], "按 buff 键 %s" % b["key_resolved"]):
+                log("  ! 补 buff：按 %s 失败（%s）→ 稍后重试" % (b["key_resolved"], b["name"]), lp)
+                continue
+            done.append(b)
+            time.sleep(buff_gcd_sec)              # 等公共冷却（瞬发法术 1.5s GCD）结束，避免下一个键按不出来
+    press_escape(ch, lp, "回血后清自己" if do_heal else "补 buff 后清自己")
     time.sleep(0.25)
     f = ensure_form(ch, lp, "cat")
     if f != "cat":
         log("  ! 变回猎豹失败（当前形态=%s，可能法力不足）；下轮战斗前会再试" % f, lp)
-    return hp >= target - 0.03
+    heal_ok = bool(do_heal and hp is not None and hp >= heal_target - 0.03)
+    return heal_ok, done
+
+
+def heal_self(ch, lp, target=HEAL_HP, max_rounds=6, buffs=None):
+    """脱战回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
+    直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量。
+    读条期间持续检测战斗记录文字里的“受到伤害”事件/自身血量下降：一旦被攻击立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。
+    buffs（到期常驻 buff 列表）不为空时在同一次人形态里顺带补完，只变一次人形、不来回变身。"""
+    ok, _done = human_self_care(ch, lp, heal_target=target, max_rounds=max_rounds, buffs=buffs)
+    return ok
 
 
 def combat_heal_self(ch, lp, target=HEAL_HP, rounds=COMBAT_HEAL_ROUNDS):
@@ -2174,17 +2274,15 @@ def buff_due(entries, last, now):
 
 
 def apply_buffs(ch, lp, due):
-    """脱战补常驻 buff：需要人形的先变人形 → F1 选自己 → 逐个按键（中间等 GCD）→ Esc 清目标 → 变回猎豹。
+    """脱战补常驻 buff：需要人形的走 human_self_care（和回血共用同一个人形态会话，只变一次人形/变回一次猎豹）
+    → F1 选自己 → 逐个按键（中间等 GCD）→ Esc 清目标；不需要人形的 buff（预留其他职业）直接在猎豹形态按。
     返回实际按过键的 buff 列表（变人形失败/按键失败的不算）。"""
     if not due:
         return []
+    if any(b.get("requires_humanoid") for b in due):
+        _ok, done = human_self_care(ch, lp, heal_target=None, buffs=due)
+        return done
     pausectl.wait_if_paused(lp, log)
-    need_h = any(b.get("requires_humanoid") for b in due)
-    if need_h:
-        f = ensure_form(ch, lp, "humanoid")
-        if f != "humanoid":
-            log("  ! 补 buff 需要人形，但变人形失败（当前形态=%s，可能没法力）→ 稍后重试" % f, lp)
-            return []
     ensure_fg(15, lp)
     if not press_key_fast(ch, lp, K_SELF, "补 buff 选自己（F1）"):   # 选自己，保证 buff 加到自己身上
         log("  ! 补 buff：选自己（%s）失败 → 仍尝试按键" % K_SELF, lp)
@@ -2200,11 +2298,6 @@ def apply_buffs(ch, lp, due):
         done.append(b)
         time.sleep(1.8)                      # 等公共冷却（瞬发法术 1.5s GCD）结束，避免下一个键按不出来
     press_escape(ch, lp, "补 buff 后清自己")
-    time.sleep(0.2)
-    if need_h:
-        f = ensure_form(ch, lp, "cat")
-        if f != "cat":
-            log("  ! 补完 buff 变回猎豹失败（当前形态=%s，可能法力不足）；下轮战斗前会再试" % f, lp)
     return done
 
 
@@ -2605,6 +2698,9 @@ def main():
         time.sleep(1.0)
     ch = mn.Chain()
     ch.refresh()
+    # 启动后自动点开聊天框“战斗记录”tab（用户接管游戏时可能切到别的 tab，战斗记录 OCR 只认战斗记录）
+    if CHAT_AUTO_SELECT:
+        select_combat_log_tab(ch, lp, why="启动后")
     # 界面识别（血量/目标框）放后台线程持续刷新：主循环只读最新缓存，战斗动作绝不等模型返回
     try:
         read_ui(mn.grab(), lp, force=True)      # 启动时同步读一次，拿到初始血量供启动回血判断
@@ -2706,7 +2802,11 @@ def main():
         log("  （忽略启动前积累的 %d 条旧战斗记录，避免把上一场战斗当成刚开始打架）" % len(_stale_ev), lp)
 
     while time.time() - t0 < max_seconds:
-        t0 += pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
+        paused_dur = pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
+        t0 += paused_dur
+        if paused_dur >= 1.0 and CHAT_AUTO_SELECT:
+            # 暂停期间用户可能接管游戏切到别的聊天 tab → 恢复后自动切回“战斗记录”
+            select_combat_log_tab(ch, lp, why="暂停恢复后")
         if time.time() - t0 >= max_seconds:
             break
         if args.stop_ms and (time.time() - t0) * 1000 > args.stop_ms:
@@ -3093,38 +3193,42 @@ def main():
             time.sleep(0.2)
             continue
 
+        # 脱战回血 + 常驻 buff 合并成同一次“人形态会话”（human_self_care）：切到人形就一起做完，
+        # 只变一次人形、只变回一次猎豹（之前回血完变回猎豹、下一轮补 buff 又变人形 → 来回变身）。
         # 回血触发：必须确认已脱战（没有任何战斗信号、最近 2s 没掉血/没打中、最近 2s 战斗记录没出现伤害文字、
         # 启动后至少观察 2s、没在打怪、不在拉怪等待窗口）。脱战前绝不切人形回血。
-        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
-                and (not in_fight_now) and (not engaged) and (not hit_ok) and stable \
-                and (last_log_ts <= 0 or (now - last_log_ts) >= HEAL_STABLE_SEC) \
-                and (now - t0) >= HEAL_STABLE_SEC \
-                and (last_pull_ts <= 0 or (now - last_pull_ts) >= PULL_GRACE_SEC) \
-                and time.time() >= next_heal:
-            ok = heal_self(ch, lp, heal_hp)
-            if HEAL_INTERRUPT_TS > 0 and time.time() - HEAL_INTERRUPT_TS < 30.0:
-                # 回血被打断 = 正在战斗 → 立即触发快速反击（不等模型下一次读血量）
-                last_hurt_ts = max(last_hurt_ts, HEAL_INTERRUPT_TS)
-                last_log_ts = max(last_log_ts, HEAL_INTERRUPT_TS)
-                HEAL_INTERRUPT_TS = 0.0
-            next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
-            continue
-
-        # 常驻 buff：脱战、不欠拾取时到期就变人形补（德鲁伊：野性印记 6 / 荆棘术 g；其他职业预留）。
-        # 和回血一样需要人形态（apply_buffs 内会先变人形→F1 选自己→按键→Esc 清目标→变回猎豹）；
-        # 即使目标框还残留一个脱战选中的目标也要补：F1 选自己会切走、结束 Esc 清掉，不能让残留目标挡住 buff。
-        if buffs and (not was_fighting) and (not need_loot) and (not in_combat) \
-                and (not in_fight_now) and (not engaged) and (not hit_ok) \
-                and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff:
-            due = buff_due(buffs, buff_last, now)
-            if due:
-                done = apply_buffs(ch, lp, due)
-                t_done = time.time()
+        out_of_combat = (not was_fighting) and (not in_combat) and (not in_fight_now) \
+            and (not engaged) and (not hit_ok)
+        need_heal = out_of_combat and heal_hp > 0 and hp > 0.02 and hp < heal_hp and stable \
+            and (last_log_ts <= 0 or (now - last_log_ts) >= HEAL_STABLE_SEC) \
+            and (now - t0) >= HEAL_STABLE_SEC \
+            and (last_pull_ts <= 0 or (now - last_pull_ts) >= PULL_GRACE_SEC) \
+            and time.time() >= next_heal
+        # 常驻 buff：脱战、不欠拾取时到期就补（目标框残留一个脱战选中的目标也不挡：F1 选自己会切走、
+        # 结束 Esc 清掉，不能让残留目标挡住 buff）；正在回血的同一次人形态里顺带把到期的 buff 一起补掉。
+        buff_window = bool(buffs) and out_of_combat and (not need_loot) \
+            and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff
+        due = buff_due(buffs, buff_last, now) if buff_window else []
+        need_buff = bool(due) and (not need_heal)
+        if need_heal or need_buff:
+            ok, done = human_self_care(
+                ch, lp, heal_target=(heal_hp if need_heal else None),
+                max_rounds=6, buffs=(due if (buff_window and due) else None))
+            t_done = time.time()
+            if buff_window and due:
                 for b in done:
                     buff_last[b["name"]] = t_done
                 if len(done) < len(due):
-                    next_buff = time.time() + 30.0     # 有没补上的（按键失败/变人形失败）→ 30s 后重试
-                continue
+                    next_buff = t_done + 30.0     # 有没补上的（按键失败/变人形失败）→ 30s 后重试
+            if need_heal:
+                if HEAL_INTERRUPT_TS > 0 and time.time() - HEAL_INTERRUPT_TS < 30.0:
+                    # 回血被打断 = 正在战斗 → 立即触发快速反击（不等模型下一次读血量）
+                    last_hurt_ts = max(last_hurt_ts, HEAL_INTERRUPT_TS)
+                    last_log_ts = max(last_log_ts, HEAL_INTERRUPT_TS)
+                    HEAL_INTERRUPT_TS = 0.0
+                next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
+            continue
+
 
         # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；
         #    战斗中（被攻击/已经打起来）不校验名字、不管是不是任务怪，直接反击

@@ -38,6 +38,12 @@ DEFAULTS = {
     "game": {
         "process": "Wow.exe",
     },
+    # 聊天框 / 战斗记录 tab（farm.py 启动后与暂停恢复后自动点一次“战斗记录”tab；用户接管时可能切到综合/团队）
+    "chat": {
+        "auto_select_combat_log": True,   # 启动/暂停恢复后自动点开“战斗记录”聊天 tab
+        "combat_log_tab_x": 122,          # “战斗记录”tab 中心的客户区坐标（按 1243x1025 校准，换 UI 布局/分辨率时改）
+        "combat_log_tab_y": 752,
+    },
     "combat": {
         # 攻击连按间隔 = attack_gcd_ms + gcd_margin_ms（余量建议 50~100ms，避免按在公共冷却里按空）
         "attack_gcd_ms": 1000,      # 猎豹形态技能 GCD（人形/法系技能为 1500）
