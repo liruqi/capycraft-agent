@@ -1084,9 +1084,9 @@ def ensure_form(ch, lp, want, tries=6):
             elif f == "bear":
                 key, label = FORM_KEYS["bear"], "取消熊形态 → 人形"
             else:
-                time.sleep(0.6)
-                f = form_of(mn.grab())
-                continue
+                # 资源条为空看不出形态（熊 0 怒气 / 猎豹 0 能量 / 人形 0 法力）：按熊形态键试一步
+                # （熊→人形；人形→熊→再按一次回到人形；若其实是猎豹下轮按猫键取消）
+                key, label = FORM_KEYS["bear"], "形态看不清 → 按熊形态键尝试变人形"
         else:  # want == "cat"
             if f == "humanoid":
                 key, label = FORM_KEYS["cat"], "变猎豹形态"
@@ -1838,6 +1838,10 @@ def main():
         in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标为准，战斗记录只在已确认战斗后延续
         stable = (now - max(last_hurt_ts, last_our_hit_ts)) >= HEAL_STABLE_SEC  # 最近 2s 没有战斗动静 → 可以停下来回血
         in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
+        # 已进入战斗（在打当前目标/被攻击过/已拉怪，直到目标死亡或逃跑放弃才清 was_fighting）→
+        # 之后严禁任何转向动作（转身正对/转身找目标/转圈）：朝向一律靠按 S 后退调整（已在边按 1 边退）
+        combat_lock = bool(in_fight_now or was_fighting or engaged or hit_ok
+                           or (last_pull_ts > 0 and (now - last_pull_ts) < PULL_GRACE_SEC))
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
 
@@ -1934,13 +1938,14 @@ def main():
                     t_hp_min = None
                     p_hp_min = None
                     hit_ok = False
+                    back_steps = 0
                     presses = 0
                     hit_presses = 0
                     no_dmg_batches = 0
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
-                    log("  ! 战斗中 → 快速 Tab 选最近目标反击（不等模型/不挑任务怪）", lp)
+                    log("  ! 战斗中 → 快速 Tab 选最近目标反击（不转向、不等模型）", lp)
                     if not fast_ready(lp):
                         time.sleep(0.15)
             # 按 1 频率 = 技能条 GCD + 80ms：距上次按 1 不足一个 GCD 就等到时间再按（不按空）
@@ -1977,7 +1982,7 @@ def main():
 
         # 回血触发：必须确认已脱战（没有任何战斗信号、最近 2s 没掉血/没打中、最近 2s 战斗记录没刷新、
         # 启动后至少观察 2s、没在打怪、不在拉怪等待窗口）。脱战前绝不切人形回血。
-        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
+        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not alive) and (not was_fighting) and (not in_combat) \
                 and (not in_fight_now) and (not engaged) and (not hit_ok) and stable \
                 and (last_log_ts <= 0 or (now - last_log_ts) >= HEAL_STABLE_SEC) \
                 and (now - t0) >= HEAL_STABLE_SEC \
@@ -2013,7 +2018,7 @@ def main():
         just_formed = False         # 本轮刚按过变猎豹键：紧接着直接按 1（不后退、不重复按形态键）
         if alive and verified is None:
             nm = ""
-            forced = in_fight_now
+            forced = combat_lock   # 已进入战斗（含刚 Tab 到的怪）→ 不校验名字、不 Esc 换目标，直接打
             if forced:
                 log("  ! 战斗中 → 不考虑任务目标/名字，直接反击（不站着挨打）", lp)
             elif target_names:
@@ -2061,8 +2066,10 @@ def main():
             bars0 = bars       # 直接用本轮截图里的姓名板，不再额外截图等待
             nb = (nearest_bar(bars0, last_bar, maxd=300) if last_bar else None) or (bars0[0] if bars0 else None)
             if nb is not None and abs(nb[0] - CENTER[0]) > DEADZONE_X:
-                if forced:
-                    log("  ! 战斗中 → 不再左右转身，直接反击（打不到时边打边按 S 后退）", lp)
+                if forced or combat_lock:
+                    if face_streak == 0:
+                        face_streak = 1
+                        log("  ! 战斗中/已开打 → 不做任何转向（调整朝向靠按 S 后退），直接攻击", lp)
                 else:
                     nb2 = face_bar(ch, lp, nb)
                     if nb2 is not None:
@@ -2144,7 +2151,7 @@ def main():
             in_fight = in_combat or engaged or hit_ok or pull_grace
             if (not fresh_pull) and tbar is not None:
                 last_bar = (tbar[0], tbar[1])
-                if not in_fight and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
+                if (not in_fight) and (not combat_lock) and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
                     # 未进战斗时：怪在角色侧面/身后，名字板偏离屏幕中心 → 转身正对（否则拉怪/近身后打不出伤害）
                     face_streak += 1
                     nb = face_bar(ch, lp, tbar)
@@ -2161,14 +2168,18 @@ def main():
                     continue
             # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
             # 最多退 COMBAT_BACK_MAX 步；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
-            backpedal = (in_combat or engaged) and (not hit_ok) and (back_steps < COMBAT_BACK_MAX) \
+            backpedal = combat_lock and (not hit_ok) and (back_steps < COMBAT_BACK_MAX) \
                 and (not fresh_pull) and (not pull_grace) and (not just_formed)   # 刚拉怪/刚变身/等待期间先直接按 1，不后退
             if backpedal:
-                r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
-                if r.get("ok"):
+                if fast_ready(lp, wait=0) and fast_tap(K_BACKWARD, 1, 0, COMBAT_BACK_MS):
                     back_steps += 1
+                    log("  ! 战斗中 → 按 S 后退调整朝向（第 %d/%d 步）" % (back_steps, COMBAT_BACK_MAX), lp)
                 else:
-                    fail_note(ch, r, lp, "战斗中后退：按 S ")
+                    r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
+                    if r.get("ok"):
+                        back_steps += 1
+                    else:
+                        fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.15)
                 combat_view_tweak(ch, lp, fix_n)
             batch = COMBAT_BACK_PRESSES if backpedal else ATTACK_BATCH
@@ -2309,8 +2320,8 @@ def main():
             # 一整批按 1 都没伤害 → 修正姿态/位置（转身正对 / 靠近 / 转圈找 / 后退）
             if hit_presses >= 1:
                 if fix_n >= 14 or presses >= 150:
-                    if in_combat_now:
-                        log("  连续修正 %d 次目标仍不掉血，但战斗记录仍在刷新 → 战斗中不逃跑/不换目标，继续打（第 %d 轮）" % (
+                    if combat_lock:
+                        log("  连续修正 %d 次目标仍不掉血，但已进入战斗 → 不逃跑/不转向/不换目标，继续按 1 打（第 %d 轮）" % (
                             fix_n, presses), lp)
                         fix_n = 0
                         hit_presses = 0
@@ -2347,11 +2358,13 @@ def main():
                     log("  按 1 没伤害（目标HP %d%%）→ 已击中过目标：停止后退/转身，原地继续按 1（第 %d 次）" % (
                         t_hp2 * 100, fix_n), lp)
                     combat_view_tweak(ch, lp, fix_n)
-                elif in_combat or engaged or pull_grace:
-                    # 已进入战斗/正在被怪打/刚拉怪，但还没打中过目标：不左右转，下一轮继续边打边按 S 后退 + 左键拖视角 + 按 1
-                    log("  按 1 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不左右转：%s（第 %d 次）" % (
+                elif combat_lock:
+                    # 已进入战斗（在打/被攻击/已拉怪）：绝不转身、不转圈；还没打中过目标 → 继续边按 1 边按 S 后退，
+                    # 靠后退调整朝向（怪会追到正面），退满 COMBAT_BACK_MAX 步后原地按 1 等判定
+                    log("  按 1 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈：%s（第 %d 次）" % (
                         t_hp2 * 100, hp2 * 100,
-                        "拉怪等待中，原地继续按 1 等怪追到正面" if (pull_grace and not (in_combat or engaged)) else "继续边打边按 S 后退，让怪追到正面",
+                        ("继续边按 1 边按 S 后退（已退 %d/%d 步）" % (back_steps, COMBAT_BACK_MAX))
+                        if back_steps < COMBAT_BACK_MAX else ("后退已满 %d 步，原地继续按 1 不转身" % back_steps),
                         fix_n), lp)
                 else:
                     # 还没进战斗、也没打中：可能是真的够不到/被挡 → 原逻辑：转身正对 / 靠近 / 转圈找
@@ -2425,14 +2438,14 @@ def main():
             last_bar = None
             continue
 
-        # 3) 画面有怪（或正在挨打，即使看不到名字板）但没选中目标 → Tab 选怪；
-        #    平时只选任务怪，正在被攻击时先选最近的敌对目标反击 → 下一轮走 0/1 流程
-        if (bars or in_combat) and not alive:
+        # 3) 画面有怪（或已在战斗中，即使当前目标框空/看不到名字板）但没选中目标 → Tab 选怪；
+        #    平时只选任务怪；战斗中（combat_lock）只 Tab 最近的怪反击、不挑任务怪、不转身不扫描
+        if (bars or combat_lock) and not alive:
             if bars:
                 last_bar = (bars[0][0], bars[0][1])
-            if in_combat and target_names:
-                log("  正在被攻击 → Tab 选最近的怪先反击（不挑任务怪）", lp)
-            ok, nm = acquire_target(ch, lp, None if in_combat else target_names, fast=in_combat)
+            if combat_lock and target_names:
+                log("  ! 战斗中/已开打 → Tab 选最近的怪先反击（不挑任务怪、不转身）", lp)
+            ok, nm = acquire_target(ch, lp, None if combat_lock else target_names, fast=combat_lock)
             if ok:
                 verified = True
                 verified_name = nm
@@ -2454,15 +2467,15 @@ def main():
                 fight_hp0 = None
                 fight_thp0 = None
             else:
-                if in_combat:
-                    log("  战斗中没选到目标 → 不逃跑/不换目标，继续等当前目标/反击", lp)
+                if combat_lock:
+                    log("  ! 战斗中没选到目标 → 不逃跑/不换目标/不转向，继续等当前目标/反击", lp)
                 else:
                     log("  没选到任务怪 → 右转走开一段再找", lp)
                     leave_area(ch, lp)
             continue
 
-        # 4) 视野里没怪：按 D 分步旋转视角找怪（约一整圈）
-        if scan_rotate(ch, lp, 10, 420):
+        # 4) 视野里没怪：按 D 分步旋转视角找怪（约一整圈）；战斗中/已开打绝不转视角
+        if (not combat_lock) and scan_rotate(ch, lp, 10, 420):
             log("旋转扫描发现红血条", lp)
             empty_scans = 0
             continue
@@ -2500,8 +2513,8 @@ def main():
             time.sleep(0.5)
             continue
         time.sleep(0.3)
-        if empty_scans % 2 == 0:
-            ch.hold(K_TURN_R, 500)      # 换个方向跑
+        if empty_scans % 2 == 0 and not combat_lock:
+            ch.hold(K_TURN_R, 500)      # 换个方向跑（战斗中/已开打不转向）
             time.sleep(0.3)
 
     ui_reader_stop()
