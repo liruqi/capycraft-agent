@@ -452,6 +452,9 @@ noca-agent/
   - 攻击用批量连按：`/keyboard/keyPress {presses: 3, interval_ms: GCD+80ms}`（默认 `1080ms`，约为 0.93 次/秒）；间隔由 `config.json` 的 `combat.attack_gcd_ms`（猎豹默认 `1000`）和 `combat.gcd_margin_ms`（默认 `80`，限制 50~100）决定，避免按在 GCD 里按空；
   - 每个动作前必须重新 `GET /screenshot/` 拿新鲜 `state_id`，否则返回 `state_stale`（`mapnav.Chain` 自动刷新重试一次）。
 - **战斗急反不走 NOCA**：检测到战斗状态后，变猎豹/按 `1`/按 `S` 后退用 `keybd_event` 直接发给前台游戏窗口（毫秒级，无需等 NOCA 的 2~3s 往返），按 `1` 之间按 `last_attack_ts` 严格隔 GCD+余量；人形/熊变猎豹也在同一轮紧接着完成。仅在窗口失焦/按键无法映射时才回退 NOCA。
+  - 直发按键带**扫描码**（`MapVirtualKeyW` + `KEYEVENTF_EXTENDEDKEY`）且每次按下保持 `combat.key_hold_ms`（默认 `80ms`）：之前 `bScan=0` 且只按 `28~30ms`，1.12 客户端按帧采样经常整下丢失 → 自动按 `1` 放不出技能、攒不上连击点（手动按 `1` 却正常）。
+  - 每次直发前后/主循环每轮都调用 `fast_release_stuck`：无条件补发 `Ctrl/Shift/Alt` 的 KEYUP，并检查 `GetAsyncKeyState` 补发仍按住的 `1/S` 松开（日志会写“发现按键卡住未松开”）；`fast_hotkey`/`fast_attack_step` 用 `try/finally` 保证一定松开，脚本结束再 `fast_release_all`。切窗口/热键中断丢 keyup 时修饰键卡在游戏里，之后按 `1` 会变 `Ctrl+1` 或被忽略。
+  - **变猎豹有 1.5s 公共冷却**（猫技能 GCD 只有 `1.0s`，`combat.form_gcd_ms` 默认 `1500`）：任何变猫路径都记 `note_cat_form()`，按 `1` 前 `cat_gcd_wait()` 补足等待，变身完不会立刻按空三下。
 - **渲染滞后 0.5~0.8s**：按完键立刻截图可能还是旧画面 → 转向/行走后 `sleep(0.75)`，找不到目标再重试抓图。
 - **转向用 A/D 键盘**：右键拖拽极敏感（6px 就转 60~90° 且带俯仰），已废弃；实测 `d` 600ms ≈ 135°，即约 **4.4~5.5 ms/°**。`questrun.py` 用「前后两次坐标求方位差」闭环纠偏。
 - **坐标读取**：地图底栏的「玩家 x,y」**只有鼠标悬停在地图上才显示**；裁剪后送 qwen3-vl OCR。OCR 若出现「超速」跳变（位移 > 间隔×1.3+1.8 单位）直接当误读丢弃。

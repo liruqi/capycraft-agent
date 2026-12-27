@@ -42,6 +42,8 @@ DEFAULTS = {
         # 攻击连按间隔 = attack_gcd_ms + gcd_margin_ms（余量建议 50~100ms，避免按在公共冷却里按空）
         "attack_gcd_ms": 1000,      # 猎豹形态技能 GCD（人形/法系技能为 1500）
         "gcd_margin_ms": 80,
+        "key_hold_ms": 80,          # 按下到松开的保持时长（20~200ms；太短客户端采样不到整下丢失）
+        "form_gcd_ms": 1500,        # 变猎豹触发的公共冷却（变身完先等完再按 1，否则按空）
     },
     "bindings": {
         "enabled": True,     # 从游戏 bindings-cache.wtf 读取实际按键

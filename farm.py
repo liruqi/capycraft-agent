@@ -118,6 +118,7 @@ COMBAT_FORM_PRESSES = 3            # 战斗中从人形/熊直接变猎豹反击
 ATTACK_GCD_MS = int(cfg.get("combat.attack_gcd_ms", 1000))
 ATTACK_GCD_MARGIN_MS = max(50, min(100, int(cfg.get("combat.gcd_margin_ms", 80))))
 ATTACK_INTERVAL = ATTACK_GCD_MS + ATTACK_GCD_MARGIN_MS
+FORM_GCD_MS = max(1200, int(cfg.get("combat.form_gcd_ms", 1500)))   # 变猎豹触发 1.5s 公共冷却（比猫技能 1.0s GCD 长，变身完立刻按 1 会按空）
 VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
 PULL_GRACE_SEC = 4.0               # 按 C 拉怪后的等待窗口：这段时间内没掉血/没打中也不算战斗，过了就回到“转身/靠近/放弃”
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
@@ -882,16 +883,111 @@ def fast_ready(lp=None, wait=0):
         return False
 
 
-def fast_tap(key, presses=1, interval_ms=0, hold_ms=28):
-    """直接发送单键连按（keybd_event 到前台游戏窗口，毫秒级，无 NOCA 2~3s 往返）。
+# keybd_event 参数类型 + 扫描码：keybd_event 传扫描码 0 时部分旧客户端（1.12）会漏认按下/松开；
+# 按住时长也要够（1.12 客户端按帧采样，30ms 太短常整下丢失，表现为“自动按 1 放不出技能、攒不上连击点”）。
+_user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ulong, ctypes.c_void_p]
+try:
+    _user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    _user32.MapVirtualKeyW.restype = ctypes.c_uint
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetAsyncKeyState.restype = ctypes.c_ushort
+except Exception:
+    pass
+
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_EXTENDED = 0x0001
+_EXT_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x90}   # 方向键/Ins/Del/NumLock 需扩展键标记
+_HELD_VKS = set()          # 脚本按下还没松开的键（异常/中断时补发松开）
+_KEY_TAP_HOLD_MS = max(40, min(200, int(cfg.get("combat.key_hold_ms", 80))))   # 按下到松开的时长（默认 80ms）
+
+
+def _vk_scan(vk):
+    try:
+        return int(_user32.MapVirtualKeyW(int(vk), 0)) & 0xFF
+    except Exception:
+        return 0
+
+
+def _send_key(vk, up=False):
+    """发送单个键按下/松开（带扫描码 + 扩展键标记），并记录按下状态"""
+    vk = int(vk)
+    scan = _vk_scan(vk)
+    flags = (_KEYEVENTF_KEYUP if up else 0) | (_KEYEVENTF_EXTENDED if vk in _EXT_VKS else 0)
+    _user32.keybd_event(vk, scan, flags, None)
+    if up:
+        _HELD_VKS.discard(vk)
+    else:
+        _HELD_VKS.add(vk)
+
+
+def _vk_down(vk):
+    _send_key(vk, up=False)
+
+
+def _vk_up(vk):
+    _send_key(vk, up=True)
+
+
+def fast_release_stuck(lp=None, force_mods=True):
+    """补发松开可能卡住的键：Ctrl/Shift/Alt 修饰键（force_mods 时无条件补发）+ 攻击键 1 + 后退 S +
+    脚本记录为还按着的键。切窗口/热键中断会丢 keyup，游戏会以为键一直按着：之后按 1 变成 Ctrl+1 或
+    被当作“还按着”直接忽略 → 自动放不出技能（只剩普攻）、攒不上连击点（手动按 1 正常）。
+    返回补发松开的键名列表；检测到系统里确实按下（卡住）的键才写日志。"""
+    fixed = []
+    if force_mods:
+        for name in ("ctrl", "shift", "alt"):
+            vk = _vk_of(name)
+            if vk is None:
+                continue
+            try:
+                down = bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+            except Exception:
+                down = False
+            _vk_up(vk)                 # 无论系统状态如何都补发一次 KEYUP，清掉游戏侧残留
+            if down:
+                fixed.append(name)
+    for name in (str(K_ATTACK), str(K_BACKWARD)):
+        vk = _vk_of(name)
+        if vk is None:
+            continue
+        try:
+            down = bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            down = False
+        if down or vk in _HELD_VKS:
+            _vk_up(vk)
+            fixed.append(name)
+    for vk in list(_HELD_VKS):
+        _vk_up(vk)
+        fixed.append("vk:%#x" % vk)
+    if fixed and lp is not None:
+        log("  ! 发现按键卡住未松开（%s）→ 已补发松开（避免自动按 1 变 Ctrl+1 / 不被游戏识别）" % "+".join(fixed), lp)
+    return fixed
+
+
+def fast_release_all(lp=None):
+    """松开所有脚本按下尚未松开的键 + 修饰键（脚本退出/异常时调用）"""
+    for vk in list(_HELD_VKS):
+        _vk_up(vk)
+    return fast_release_stuck(lp, force_mods=True)
+
+
+def fast_tap(key, presses=1, interval_ms=0, hold_ms=None, lp=None):
+    """直接发送单键连按（keybd_event + 扫描码到前台游戏窗口，毫秒级，无 NOCA 2~3s 往返）。
+    hold_ms = 每次按下保持时长（默认 _KEY_TAP_HOLD_MS=80ms；太短客户端采样不到整下丢失）；
     interval_ms = 两次按下的间隔（GCD+余量），避免按空。返回 False 表示按键映射未知，由调用方回退 NOCA。"""
     vk = _vk_of(key)
     if vk is None:
         return False
+    if hold_ms is None:
+        hold_ms = _KEY_TAP_HOLD_MS
+    fast_release_stuck(lp)
     for i in range(presses):
-        _user32.keybd_event(vk, 0, 0, 0)
-        time.sleep(hold_ms / 1000.0)
-        _user32.keybd_event(vk, 0, 2, 0)
+        _vk_down(vk)
+        try:
+            time.sleep(max(0.01, hold_ms / 1000.0))
+        finally:
+            _vk_up(vk)
         if i + 1 < presses:
             rest = (interval_ms - hold_ms) / 1000.0
             if rest > 0:
@@ -899,57 +995,68 @@ def fast_tap(key, presses=1, interval_ms=0, hold_ms=28):
     return True
 
 
-def fast_hold(key, ms):
+def fast_hold(key, ms, lp=None):
     """直接按住单键 ms 毫秒后松开（keybd_event 直发，绕过 NOCA 2~3s 往返）。返回 False 表示按键映射未知。"""
     vk = _vk_of(key)
     if vk is None:
         return False
-    _user32.keybd_event(vk, 0, 0, 0)
+    fast_release_stuck(lp)
+    _vk_down(vk)
     try:
         time.sleep(max(0.02, ms / 1000.0))
     finally:
-        _user32.keybd_event(vk, 0, 2, 0)
+        _vk_up(vk)
     return True
 
 
-def fast_hotkey(keys):
-    """直接发送组合键（如 ctrl+f3 变猎豹），返回 False 表示无法映射 → 回退 NOCA"""
+def fast_hotkey(keys, hold_ms=None, lp=None):
+    """直接发送组合键（如 ctrl+f3 变猎豹），返回 False 表示无法映射 → 回退 NOCA。
+    try/finally 保证修饰键一定松开（切窗/异常也补发 KEYUP，防止 Ctrl 卡住让后续按 1 失效）。"""
     vks = [_vk_of(k) for k in keys]
     if not vks or any(v is None for v in vks):
         return False
-    for v in vks[:-1]:
-        _user32.keybd_event(v, 0, 0, 0)
-        time.sleep(0.03)
-    last = vks[-1]
-    _user32.keybd_event(last, 0, 0, 0)
-    time.sleep(0.05)
-    _user32.keybd_event(last, 0, 2, 0)
-    for v in reversed(vks[:-1]):
-        _user32.keybd_event(v, 0, 2, 0)
+    if hold_ms is None:
+        hold_ms = _KEY_TAP_HOLD_MS
+    fast_release_stuck(lp)
+    pressed = []
+    try:
+        for v in vks[:-1]:
+            _vk_down(v)
+            pressed.append(v)
+            time.sleep(0.04)
+        _vk_down(vks[-1])
+        pressed.append(vks[-1])
+        time.sleep(max(0.05, hold_ms / 1000.0))
+    finally:
+        for v in reversed(pressed):
+            _vk_up(v)
+        fast_release_stuck(None, force_mods=True)    # 再补一次修饰键松开，确保游戏侧没残留 Ctrl/Shift/Alt
     return True
 
 
-def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0):
-    """战斗中一步动作：按 1 攻击（间隔符合 GCD+余量），同时按住 S 后退 back_ms（真正边打边退）。
-    全程直接键鼠事件、毫秒级完成，不等 NOCA 往返/模型。返回 False 表示按键映射缺失 → 调用方走 NOCA 兜底。"""
+def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0, lp=None):
+    """战斗中一步动作：按 1 攻击（保持 _KEY_TAP_HOLD_MS，间隔 GCD+余量），同时按住 S 后退 back_ms（真正边打边退）。
+    全程直接键鼠事件、毫秒级完成，不等 NOCA 往返/模型；try/finally 保证 1 和 S 都松开（不卡键）。
+    返回 False 表示按键映射缺失 → 调用方走 NOCA 兜底。"""
     vk_a = _vk_of(attack_key)
     if vk_a is None:
         return False
     vk_b = _vk_of(back_key) if (back_key and back_ms > 0) else None
+    fast_release_stuck(lp)
     t0 = time.time()
-    t_back = t0
-    back_release = t0 + back_ms / 1000.0
+    down_a = False
     try:
         presses = max(1, int(presses))
         for i in range(presses):
-            _user32.keybd_event(vk_a, 0, 0, 0)
-            time.sleep(0.03)
-            _user32.keybd_event(vk_a, 0, 2, 0)
+            _vk_down(vk_a)
+            down_a = True
+            time.sleep(_KEY_TAP_HOLD_MS / 1000.0)
+            _vk_up(vk_a)
+            down_a = False
             if i == 0 and vk_b is not None:
                 # 第一下先按出去（避免移动中按不出技能），紧接着按住 S 后退
-                _user32.keybd_event(vk_b, 0, 0, 0)
-                t_back = time.time()
-                back_release = t_back + back_ms / 1000.0
+                _vk_down(vk_b)
+                back_release = time.time() + back_ms / 1000.0
             if i + 1 < presses:
                 target = t0 + (i + 1) * interval_ms / 1000.0
             elif vk_b is not None:
@@ -959,7 +1066,7 @@ def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0)
             while True:
                 now = time.time()
                 if vk_b is not None and now >= back_release:
-                    _user32.keybd_event(vk_b, 0, 2, 0)
+                    _vk_up(vk_b)
                     vk_b = None
                 if now >= target:
                     break
@@ -968,8 +1075,10 @@ def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0)
                     nxt = min(nxt, back_release)
                 time.sleep(max(0.0, min(0.05, nxt - now)))
     finally:
+        if down_a:
+            _vk_up(vk_a)
         if vk_b is not None:
-            _user32.keybd_event(vk_b, 0, 2, 0)
+            _vk_up(vk_b)
     return True
 
 
@@ -1288,6 +1397,22 @@ def form_of(im):
     return "unknown"
 
 
+_CAT_FORM_TS = 0.0      # 最近一次按变身键变猎豹的时间（用于等变身 1.5s 公共冷却）
+
+
+def note_cat_form():
+    """记录刚刚按下变猎豹键：之后 FORM_GCD_MS 内按 1 放不出技能。"""
+    global _CAT_FORM_TS
+    _CAT_FORM_TS = time.time()
+
+
+def cat_gcd_wait():
+    """距变身 1.5s 公共冷却结束还要等多少秒（没变身/已过 → 0）"""
+    if _CAT_FORM_TS <= 0.0:
+        return 0.0
+    return max(0.0, _CAT_FORM_TS + (FORM_GCD_MS + ATTACK_GCD_MARGIN_MS) / 1000.0 - time.time())
+
+
 def ensure_form(ch, lp, want, tries=6):
     """确保处于 want 形态（humanoid / cat）。按对应形态键：猫/熊再按一次 = 取消形态变人形。
     按键后分两次确认（1.3s / 2.2s），避免变身动画慢时误判而多按一次把形态又切回去。
@@ -1325,6 +1450,8 @@ def ensure_form(ch, lp, want, tries=6):
             time.sleep(0.5)
             continue
         log("  %s（%s）成功" % (label, "+".join(key)), lp)
+        if want == "cat":
+            note_cat_form()
         for delay in (1.3, 0.9):
             time.sleep(delay)
             f = form_of(mn.grab())
@@ -1349,12 +1476,15 @@ def ensure_cat_ready(ch, lp, tries=2):
         if i == 0:
             log("  → 变猎豹（%s）%s" % ("+".join(FORM_KEYS["cat"]), why), lp)
         ensure_fg(15, lp)
-        if not (fast_ready(lp) and fast_hotkey(FORM_KEYS["cat"])):
+        if fast_ready(lp) and fast_hotkey(FORM_KEYS["cat"]):
+            note_cat_form()
+        else:
             r = ch.hotkey(FORM_KEYS["cat"])
             if not r.get("ok"):
                 fail_note(ch, r, lp, "变猎豹")
                 time.sleep(0.4)
                 continue
+            note_cat_form()
         # 等变身动画 + 资源条刷新（刚变猫时能量可能从 0 开始，稍等一下让黄色能量条出现）
         time.sleep(0.9)
         f2 = form_of(mn.grab())
@@ -1459,6 +1589,7 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         f_now = form_of(mn.grab())
         if f_now in ("humanoid", "bear"):
             if fast_ready(lp, wait=5) and fast_hotkey(FORM_KEYS["cat"]):
+                note_cat_form()
                 log("  ! 回血被打断 → 立即变回猎豹（不等 NOCA）", lp)
             else:
                 ensure_form(ch, lp, "cat")
@@ -2057,6 +2188,10 @@ def main():
             continue
 
         now = time.time()
+        # 每轮清一次残留按键：切窗口/热键中断丢 keyup 时 Ctrl/Shift/Alt 或 1/S 会卡在游戏里，
+        # 之后自动按 1 变成 Ctrl+1 或被忽略 → 放不出技能、攒不上连击点（手动按 1 反而正常）。
+        if fast_ready(lp):
+            fast_release_stuck(lp)
         # 战斗记录文字事件（后台 OCR 线程逐行识别并按文字内容分类，见 classify_log_line）：
         #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
         #   红字“你离得太远了/必须面对目标”也不算战斗，分别触发走向目标/转身）。
@@ -2259,7 +2394,8 @@ def main():
                 last_form_try = now
                 if fast_ready(lp, wait=10) and fast_hotkey(FORM_KEYS["cat"]):
                     transformed = True
-                    last_attack_ts = time.time()     # 变身也走一次 GCD → 按 1 等够 GCD 再按，避免按空
+                    note_cat_form()                  # 变身走 1.5s 公共冷却：按 1 要等冷却结束再按，避免按空
+                    last_attack_ts = time.time()
                     log("  ! 战斗中（形态=%s）→ 立即变猎豹（%s），不等模型" % (
                         f_now, "+".join(FORM_KEYS["cat"])), lp)
                     time.sleep(0.15)
@@ -2268,6 +2404,7 @@ def main():
                     kr = ch.hotkey(FORM_KEYS["cat"])
                     if kr.get("ok"):
                         transformed = True
+                        note_cat_form()
                         last_attack_ts = time.time()
                         log("  ! 战斗中（形态=%s）→ 立即变猎豹（%s），不等模型" % (
                             f_now, "+".join(FORM_KEYS["cat"])), lp)
@@ -2301,7 +2438,7 @@ def main():
                     if not fast_ready(lp):
                         time.sleep(0.15)
             # 按 1 频率 = 技能条 GCD + 80ms：距上次按 1 不足一个 GCD 就等到时间再按（不按空）
-            wait_g = last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time()
+            wait_g = max(last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time(), cat_gcd_wait())
             if wait_g > 0.01:
                 time.sleep(min(wait_g, 2.0))
             do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX and hurt_recent \
@@ -2311,7 +2448,7 @@ def main():
             # 直接键鼠事件：按 1 攻击 +（未命中且未满 3 步时）同时按住 S 后退 COMBAT_BACK_MS
             if fast_ready(lp, wait=5) and fast_attack_step(
                     K_ATTACK, 1, ATTACK_INTERVAL,
-                    K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0):
+                    K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0, lp=lp):
                 if do_back:
                     back_steps += 1
                     log("  ! 战斗中 → 边按 1 边按 S 后退（第 %d/%d 步，不等模型）" % (
@@ -2448,14 +2585,16 @@ def main():
                 last_form_try = time.time()
                 if fast_ready(lp, wait=10) and fast_hotkey(FORM_KEYS["cat"]):
                     just_formed = True
-                    log("  变猎豹形态（%s）→ 紧接着按 1 反击（不等模型）" % ("+".join(FORM_KEYS["cat"])), lp)
+                    note_cat_form()
+                    log("  变猎豹形态（%s）→ 按 1 反击（等变身 1.5s 公共冷却过后再按）" % ("+".join(FORM_KEYS["cat"])), lp)
                     time.sleep(0.15)
                 else:
                     ensure_fg(10, lp)
                     kr = ch.hotkey(FORM_KEYS["cat"])
                     if kr.get("ok"):
                         just_formed = True
-                        log("  变猎豹形态（%s）→ 紧接着按 1 反击（不等模型）" % ("+".join(FORM_KEYS["cat"])), lp)
+                        note_cat_form()
+                        log("  变猎豹形态（%s）→ 按 1 反击（等变身 1.5s 公共冷却过后再按）" % ("+".join(FORM_KEYS["cat"])), lp)
                         time.sleep(0.15)
                     else:
                         fail_note(ch, kr, lp, "拉怪前变猎豹")
@@ -2502,7 +2641,8 @@ def main():
                     last_form_try = time.time()
                     if fast_ready(lp, wait=15) and fast_hotkey(FORM_KEYS["cat"]):
                         just_formed = True
-                        log("  ! 形态=%s → 变猎豹（%s）并紧接着按 1 %s（不等模型）" % (
+                        note_cat_form()
+                        log("  ! 形态=%s → 变猎豹（%s）→ 按 1 %s（等变身 1.5s 公共冷却过后再按）" % (
                             f, "+".join(FORM_KEYS["cat"]),
                             "反击" if in_fight_now else "攻击"), lp)
                         time.sleep(0.15)
@@ -2511,7 +2651,8 @@ def main():
                         kr = ch.hotkey(FORM_KEYS["cat"])
                         if kr.get("ok"):
                             just_formed = True
-                            log("  ! 形态=%s → 变猎豹（%s）并紧接着按 1 %s（不等模型）" % (
+                            note_cat_form()
+                            log("  ! 形态=%s → 变猎豹（%s）→ 按 1 %s（等变身 1.5s 公共冷却过后再按）" % (
                                 f, "+".join(FORM_KEYS["cat"]),
                                 "反击" if in_fight_now else "攻击"), lp)
                             time.sleep(0.15)
@@ -2555,10 +2696,13 @@ def main():
                         fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.15)
                 combat_view_tweak(ch, lp, fix_n)
+            w_form = cat_gcd_wait()
+            if w_form > 0.05:
+                time.sleep(min(w_form, 2.0))    # 刚变身猎豹要走 1.5s 公共冷却：等冷却结束再按 1，避免第一下按空
             batch = COMBAT_BACK_PRESSES if backpedal else ATTACK_BATCH
             presses += batch
             # 攻击批次同样优先用直接按键（毫秒级，按 GCD+80ms 间隔），不再每个批次等 NOCA 2~3s 往返
-            if not (fast_ready(lp, wait=0) and fast_tap(K_ATTACK, batch, ATTACK_INTERVAL)):
+            if not (fast_ready(lp, wait=0) and fast_tap(K_ATTACK, batch, ATTACK_INTERVAL, lp=lp)):
                 if not press_one(ch, lp, batch, ATTACK_INTERVAL):
                     continue
             last_attack_ts = time.time()
@@ -2886,6 +3030,10 @@ def main():
 
     ui_reader_stop()
     clog_stop()
+    try:
+        fast_release_all(lp)
+    except Exception:
+        pass
     log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
     print("LOG:", lp)
 
