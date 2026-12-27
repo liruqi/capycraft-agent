@@ -5,12 +5,13 @@
 
 寻路原理（用户思路）：
   - 打开世界地图，鼠标悬停在地图上让底栏显示“玩家 x,y”；
-  - 出发前先“W 试探前进+原地小步右转”测出当前朝向，按规划路线第一段的目标方位转向摆正，再按 NumLock 奔跑；
+  - 启动后先走直线：立即“W 试探前进+原地小步右转”测出当前朝向，转向终点直线方位后按 NumLock 奔跑（不等路线规划）；
+  - 同时后台基于地图截图规划路线：把地图截图裁出来画 7x8 网格（A-G / 1-8）交给视觉模型规划格子路线（避开高山/峡谷，湖泊水面可通行）；
+    校验为合法相邻格子序列后，把路线直接画回地图截图上；规划完成后暂停前进，用 Windows 原生弹窗展示“截图+规划路线图”，
+    用户手动确认：Enter/【采用规划路线】→ 从当前位置续接规划途经点走；Esc/【继续直线】→ 无视规划继续直线；
   - 按 NumLock 进入自动奔跑（再按一次停止；只按一次，没动就停掉改 W 分段，避免又把它按关）；地图不用关，奔跑中地图上的坐标照常更新；
   - 每轮截图 → 局部放大底栏 → 小模型 OCR 出玩家坐标；
   - 用前后两次坐标位移算出实际朝向，与“指向目标的方位角”比较，误差 > 8° 就按住 A/D 转向（边跑边转）；
-  - 出发前把地图截图裁出来画 7x8 网格（A-G / 1-8）交给视觉模型规划格子路线：避开高山/峡谷，湖泊水面可通行；
-    路线校验为合法相邻格子序列后，按拐点格中心作为途经点依次走；
   - 奔跑中每 N 轮关地图截画面问视觉模型（选择题）正前方近处是否被陡坡/大树/岩石挡住 → 有就提前向侧方转 75° 前进一段绕开；
   - 连续几轮没位移（卡住）→ 关地图截图问模型往 left/right/back 绕 → 转向并前进一段后继续；自动奔跑连卡 2 次则切 W 分段前进；
   - 人形态按 `H` 原野疾驰加速奔跑：只按一次，靠右上角 buff 图标判断是否生效（图标在就不重复按，消失了才再按）；`config.json` 的 `keys.sprint` 可改键；
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
 
@@ -60,13 +62,13 @@ BAR_BOX = (440, 930, 720, 960)       # 底栏整行“鼠标 x,y 玩家 a,b”
 COORD_PROMPT = "只输出图中的两个数字（玩家坐标），用英文逗号分隔，如 74,55。不要输出其他内容。"
 HOVER_DESK = (610, 495)              # 悬停在地图中央的桌面坐标
 
-TURN_MS_PER_DEG = 5.5                # A/D 键盘转向：约 180°/s ⇒ 5.5ms/°
 TURN_MIN_MS, TURN_MAX_MS = 60, 1100
 STOP_DIST = 1.6                      # 到达判定（地图单位）
 MAX_ITERS = 45
 STUCK_LIMIT = 3
 
 _LOG = None
+_LOG_LOCK = threading.Lock()
 
 
 def set_log(path):
@@ -76,13 +78,14 @@ def set_log(path):
 
 def log(msg):
     line = time.strftime("%H:%M:%S ") + str(msg)
-    print(line, flush=True)
-    if _LOG:
-        try:
-            with open(_LOG, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except Exception:
-            pass
+    with _LOG_LOCK:
+        print(line, flush=True)
+        if _LOG:
+            try:
+                with open(_LOG, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
 
 
 # ---------------- 坐标变换 ----------------
@@ -810,6 +813,333 @@ def plan_route_im(im, sx, sy, tx, ty):
     return wps, cells
 
 
+def draw_route(im, sx, sy, tx, ty, wps, cells=None):
+    """地图裁切图（带 7x8 网格/S/T）上画规划路线：橙色=模型给的格子中心连线，红色=实际途经点/终点及编号"""
+    crop = draw_cells(im, sx, sy, tx, ty)
+    d = ImageDraw.Draw(crop)
+    try:
+        font = ImageFont.truetype("arialbd.ttf", 14)
+    except Exception:
+        font = ImageFont.load_default()
+    if cells:
+        pts = [_local_px(sx, sy)]
+        for c in cells:
+            pts.append(_local_px(*cell_center(c)))
+        pts.append(_local_px(tx, ty))
+        if len(pts) >= 2:
+            d.line(pts, fill=(255, 150, 0), width=3)
+    pts2 = [_local_px(sx, sy)] + [_local_px(px, py) for px, py in wps]
+    if len(pts2) >= 2:
+        d.line(pts2, fill=(230, 30, 30), width=4)
+    for i, (px, py) in enumerate(wps):
+        lx, ly = _local_px(px, py)
+        d.ellipse([lx - 7, ly - 7, lx + 7, ly + 7], fill=(230, 30, 30), outline=(255, 255, 255), width=2)
+        d.text((lx + 9, ly - 18), str(i + 1), fill=(255, 255, 0), font=font)
+    return crop
+
+
+def remaining_route(wps, sx, sy, x, y):
+    """用户确认采用规划路线后，把路线投影到当前位置，返回后续还要走的途经点（含终点）。
+    避免直线走了一段后还掉头回到已经错过的早期途经点。"""
+    if not wps:
+        return []
+    pts = [(sx, sy)] + list(wps)
+    best_d, best_j = None, 0
+    for j in range(len(pts) - 1):
+        ax, ay = pts[j]
+        bx, by = pts[j + 1]
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) / l2))
+        d = math.hypot(x - (ax + t * vx), y - (ay + t * vy))
+        if best_d is None or d < best_d:
+            best_d, best_j = d, j
+    rem = list(pts[best_j + 1:])
+    while len(rem) > 1 and math.hypot(rem[0][0] - x, rem[0][1] - y) <= WAYPOINT_STOP:
+        rem.pop(0)
+    return rem
+
+
+def _win32_route_popup(preview, text, state):
+    """Windows 原生 Win32 弹窗（ctypes user32/gdi32，不依赖 tkinter）：
+    顶部显示规划路线预览图（BMP 位图，按屏幕/游戏窗口右侧空间缩放），下方说明文字，
+    两个按钮【继续直线】【采用规划路线】；Enter=采用，Esc/关闭=继续直线；state["cancel"] 置位则关闭返回 cancel。"""
+    import ctypes
+    import tempfile
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+    LR = ctypes.c_ssize_t
+    LRESULT = ctypes.c_ssize_t
+    WPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", wintypes.UINT),
+                    ("lpfnWndProc", WPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR)]
+
+    def sig(fn, args, ret):
+        fn.argtypes = args
+        fn.restype = ret
+
+    HWND, UINT, DWORD, INT, BOOL = wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_int, wintypes.BOOL
+    sig(kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HINSTANCE)
+    sig(user32.RegisterClassW, [ctypes.POINTER(WNDCLASSW)], wintypes.ATOM)
+    sig(user32.UnregisterClassW, [wintypes.LPCWSTR, wintypes.HINSTANCE], BOOL)
+    sig(user32.DefWindowProcW, [HWND, UINT, wintypes.WPARAM, wintypes.LPARAM], LRESULT)
+    sig(user32.CreateWindowExW, [DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, DWORD, INT, INT, INT, INT,
+                                 HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID], HWND)
+    sig(user32.DestroyWindow, [HWND], BOOL)
+    sig(user32.PostQuitMessage, [INT], None)
+    sig(user32.PostMessageW, [HWND, UINT, wintypes.WPARAM, wintypes.LPARAM], BOOL)
+    sig(user32.SendMessageW, [HWND, UINT, wintypes.WPARAM, wintypes.LPARAM], LRESULT)
+    sig(user32.PeekMessageW, [ctypes.POINTER(wintypes.MSG), HWND, UINT, UINT, UINT], BOOL)
+    sig(user32.TranslateMessage, [ctypes.POINTER(wintypes.MSG)], BOOL)
+    sig(user32.DispatchMessageW, [ctypes.POINTER(wintypes.MSG)], LRESULT)
+    sig(user32.SetWindowPos, [HWND, HWND, INT, INT, INT, INT, UINT], BOOL)
+    sig(user32.ShowWindow, [HWND, INT], BOOL)
+    sig(user32.SetForegroundWindow, [HWND], BOOL)
+    sig(user32.SetFocus, [HWND], HWND)
+    sig(user32.GetSystemMetrics, [INT], INT)
+    sig(user32.AdjustWindowRectEx, [ctypes.POINTER(wintypes.RECT), DWORD, BOOL, DWORD], BOOL)
+    sig(user32.LoadImageW, [wintypes.HINSTANCE, wintypes.LPCWSTR, UINT, INT, INT, UINT], wintypes.HANDLE)
+    sig(user32.LoadCursorW, [wintypes.HINSTANCE, ctypes.c_void_p], wintypes.HANDLE)
+    sig(user32.GetSysColorBrush, [INT], wintypes.HBRUSH)
+    sig(gdi32.CreateFontW, [INT, INT, INT, INT, INT, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                            wintypes.LPCWSTR], wintypes.HANDLE)
+    sig(gdi32.DeleteObject, [wintypes.HANDLE], BOOL)
+
+    ID_REJECT, ID_ACCEPT = 102, 101
+    WM_COMMAND, WM_KEYDOWN, WM_CLOSE, WM_DESTROY, WM_QUIT = 0x0111, 0x0100, 0x0010, 0x0002, 0x0012
+    WM_SETFONT, STM_SETIMAGE = 0x0030, 0x0172
+    WS_CHILD, WS_VISIBLE, WS_TABSTOP = 0x40000000, 0x10000000, 0x00010000
+    WS_POPUP, WS_CAPTION, WS_SYSMENU = 0x80000000, 0x00C00000, 0x00080000
+    WS_EX_TOPMOST, WS_EX_DLGMODALFRAME = 0x00000008, 0x00000001
+    SS_LEFT, SS_BITMAP = 0x00000000, 0x0000000E
+    BS_PUSHBUTTON, BS_DEFPUSHBUTTON = 0, 1
+    SWP_SHOWWINDOW, PM_REMOVE, VK_RETURN, VK_ESCAPE = 0x0040, 0x0001, 0x0D, 0x1B
+    IMAGE_BITMAP, LR_LOADFROMFILE = 0, 0x0010
+
+    ans = {"v": "reject"}
+    hinst = kernel32.GetModuleHandleW(None)
+    cls = "QuestRunRoute_%d_%d" % (os.getpid(), int(time.time() * 1000) % 1000000)
+
+    def wndproc(hwnd, msg, wparam, lparam):
+        if msg == WM_COMMAND:
+            cid = int(wparam) & 0xFFFF
+            if cid == ID_ACCEPT or cid == ID_REJECT:
+                ans["v"] = "accept" if cid == ID_ACCEPT else "reject"
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            return 0
+        if msg == WM_CLOSE:
+            user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WPROC(wndproc)
+    sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    v = mn.VIS or (0, 0, 1234, 1019)
+    right_space = sw - (v[0] + v[2]) - 24
+    max_w = 600 if right_space < 520 else min(720, max(420, right_space - 30))
+    max_h = max(280, min(600, sh - 360))
+    im2 = None
+    if preview is not None:
+        im2 = preview.convert("RGB")
+        sc = min(max_w / float(im2.width), max_h / float(im2.height), 1.0)
+        if sc < 1.0:
+            im2 = im2.resize((max(1, int(im2.width * sc)), max(1, int(im2.height * sc))), Image.LANCZOS)
+    img_w, img_h = (im2.size if im2 is not None else (0, 0))
+    content_w = max(520, img_w)
+    text_h = 140
+    margin = 12
+    btn_h, reject_w, accept_w = 36, 150, 190
+    text_y = margin + (img_h + 10 if img_h else 0)
+    btn_y = text_y + text_h + 10
+    client_w = content_w + margin * 2
+    client_h = btn_y + btn_h + margin
+
+    style = WS_POPUP | WS_CAPTION | WS_SYSMENU
+    exstyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME
+    rc = wintypes.RECT(0, 0, client_w, client_h)
+    user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, exstyle)
+    out_w, out_h = rc.right - rc.left, rc.bottom - rc.top
+    right_x = v[0] + v[2] + 10
+    wx = right_x if right_x + out_w <= sw - 4 else max(0, (sw - out_w) // 2)
+    wy = max(0, min(sh - out_h - 32, (sh - out_h) // 2))
+
+    wc = WNDCLASSW()
+    wc.style = 0
+    wc.lpfnWndProc = proc
+    wc.cbClsExtra = 0
+    wc.cbWndExtra = 0
+    wc.hInstance = hinst
+    wc.hIcon = None
+    wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
+    wc.hbrBackground = user32.GetSysColorBrush(15)
+    wc.lpszMenuName = None
+    wc.lpszClassName = cls
+    if not user32.RegisterClassW(ctypes.byref(wc)):
+        raise ctypes.WinError()
+    hwnd = None
+    bmp_path = None
+    himg = None
+    hfont = None
+    try:
+        hwnd = user32.CreateWindowExW(exstyle, cls, "寻路 · 规划路线确认", style,
+                                      wx, wy, out_w, out_h, None, None, hinst, None)
+        if not hwnd:
+            raise ctypes.WinError()
+        state["hwnd"] = hwnd
+        hfont = gdi32.CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, "Microsoft YaHei UI")
+        # 预览图
+        if im2 is not None:
+            bmp_path = os.path.join(tempfile.gettempdir(), "questrun_route_%d.bmp" % os.getpid())
+            im2.save(bmp_path, "BMP")
+            himg = user32.LoadImageW(None, bmp_path, IMAGE_BITMAP, img_w, img_h, LR_LOADFROMFILE)
+            if himg:
+                pic = user32.CreateWindowExW(0, "STATIC", None, WS_CHILD | WS_VISIBLE | SS_BITMAP,
+                                             margin, margin, img_w, img_h, hwnd, None, hinst, None)
+                if pic:
+                    user32.SendMessageW(pic, STM_SETIMAGE, 0, himg)
+        # 说明文字
+        lbl = user32.CreateWindowExW(0, "STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                     margin, text_y, content_w, text_h, hwnd, None, hinst, None)
+        # 按钮
+        btn_rej = user32.CreateWindowExW(0, "BUTTON", "继续直线（Esc）",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         client_w - margin - accept_w - 12 - reject_w, btn_y, reject_w, btn_h,
+                                         hwnd, wintypes.HMENU(ID_REJECT), hinst, None)
+        btn_acc = user32.CreateWindowExW(0, "BUTTON", "采用规划路线（Enter）",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                         client_w - margin - accept_w, btn_y, accept_w, btn_h,
+                                         hwnd, wintypes.HMENU(ID_ACCEPT), hinst, None)
+        if hfont:
+            for c in (lbl, btn_rej, btn_acc):
+                if c:
+                    user32.SendMessageW(c, WM_SETFONT, hfont, 1)
+        if btn_acc:
+            user32.SetFocus(btn_acc)
+        user32.SetWindowPos(hwnd, wintypes.HWND(-1), wx, wy, out_w, out_h, SWP_SHOWWINDOW)
+        user32.ShowWindow(hwnd, 5)   # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+        msg = wintypes.MSG()
+        running = True
+        while running:
+            if state.get("cancel"):
+                ans["v"] = "cancel"
+                user32.DestroyWindow(hwnd)
+                break
+            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                if msg.message == WM_QUIT:
+                    running = False
+                    break
+                if msg.message == WM_KEYDOWN:
+                    if msg.wParam == VK_RETURN:
+                        ans["v"] = "accept"
+                        user32.DestroyWindow(hwnd)
+                        break
+                    if msg.wParam == VK_ESCAPE:
+                        ans["v"] = "reject"
+                        user32.DestroyWindow(hwnd)
+                        break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            time.sleep(0.03)
+    finally:
+        state.pop("hwnd", None)
+        if hfont:
+            gdi32.DeleteObject(hfont)
+        if himg:
+            gdi32.DeleteObject(himg)
+        try:
+            user32.UnregisterClassW(cls, hinst)
+        except Exception:
+            pass
+        if bmp_path:
+            try:
+                os.remove(bmp_path)
+            except Exception:
+                pass
+    return ans["v"]
+
+
+def route_confirm_popup(preview, cells, wps, sx, sy, tx, ty, state):
+    """弹窗展示规划路线图，让用户手动确认：返回 "accept"（采用规划路线）/ "reject"（继续直线）。
+    Windows 原生 Win32 弹窗（ctypes，无 tkinter 依赖）；弹窗会抢前台焦点，调用前主循环必须已停步并等待确认。"""
+    cells_txt = " → ".join(cells) if cells else "(无格子信息)"
+    wps_txt = " → ".join("(%d,%d)" % (int(round(px)), int(round(py))) for px, py in wps)
+    info = ("起点 (%d,%d) → 终点 (%d,%d)\n"
+            "模型规划格子：%s\n"
+            "途经点：%s\n\n"
+            "请确认：按【采用规划路线】改走上述路线；\n"
+            "按【继续直线】则无视规划，直接朝终点走。") % (
+        int(round(sx)), int(round(sy)), int(round(tx)), int(round(ty)), cells_txt, wps_txt)
+    try:
+        return _win32_route_popup(preview, info, state)
+    except Exception as e:
+        log("  ! 弹窗失败（%s）→ 默认继续直线" % str(e)[:80])
+        return "reject"
+
+
+def _route_plan_worker(im, sx, sy, tx, ty, state):
+    """后台线程：地图截图→视觉模型规划路线；完成后等主循环暂停游戏再弹窗让用户确认。
+    state["status"]: planning → ready（等主循环 ui_go）→ asking → accept/reject / failed"""
+    try:
+        log("🗺 后台地图路线规划中（同时先沿直线朝目标走）…")
+        wps, cells = plan_route_im(im, sx, sy, tx, ty)
+        if state.get("cancel"):
+            return
+        if not wps:
+            state["status"] = "failed"
+            log("🗺 后台路线规划没得到可用路线 → 继续直线前往目标")
+            return
+        log("🗺 后台路线规划完成：%s → 途经点 %s（等用户确认是否采用）" % (
+            "→".join(cells), " → ".join("(%.0f,%.0f)" % p for p in wps)))
+        try:
+            preview = draw_route(im, sx, sy, tx, ty, wps, cells)
+            try:
+                rp = os.path.join(noca.SHOTS, "route_plan.png")
+                preview.save(rp)
+                log("🗺 路线已直接画在地图截图上 → %s" % rp)
+            except Exception:
+                pass
+        except Exception as e:
+            log("  ! 画路线预览图失败（%s）→ 弹窗只显示文字" % str(e)[:60])
+            preview = None
+        state["wps"], state["cells"], state["preview"] = wps, cells, preview
+        state["status"] = "ready"
+        while not state.get("cancel") and not state.get("ui_go"):
+            time.sleep(0.1)
+        if state.get("cancel"):
+            return
+        ans = route_confirm_popup(preview, cells, wps, sx, sy, tx, ty, state)
+        if ans == "cancel":
+            state["decision"] = "reject"
+            state["status"] = "failed"
+            return
+        state["decision"] = ans
+        state["status"] = ans
+        log("🗺 用户确认：%s" % ("采用规划路线" if ans == "accept" else "继续直线前往目标"))
+    except Exception as e:
+        state["status"] = "failed"
+        state["error"] = str(e)
+        state["decision"] = "reject"
+        log("🗺 后台路线规划异常: %s → 继续直线" % str(e)[:90])
+
+
 def ensure_humanoid(ch):
     """原野疾驰（H）只能人形态用：寻路前若在猎豹/熊形态，先按形态键变回人形（失败不影响寻路）"""
     try:
@@ -844,7 +1174,9 @@ def ensure_humanoid(ch):
 def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     """自动寻路到地图坐标 (tx,ty)。返回 "arrived" / "timeout" / "combat" / "error"。
     出发前：若在猎豹/熊形态先切回人形（可按 H 原野疾驰加速奔跑，按一次有 buff 图标，过期才再按）；
-    开始时先把地图截图+格子网格交给视觉模型规划路线（避开高山/峡谷、水面可走）；
+    启动后立刻按直线方位校准朝向并开跑（先走直线，不等路线规划）；
+    同时后台把地图截图+格子网格交给视觉模型规划路线（避开高山/峡谷、水面可走），
+    规划完成后暂停脚步弹窗展示路线图，用户手动确认（Enter/按钮=采用规划路线，Esc=继续直线）；
     奔跑中定期用视觉模型看前方障碍主动绕行；卡住时问模型往哪边绕。"""
     ensure_humanoid(ch)
     im = map_state(ch)
@@ -875,28 +1207,27 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     if dist <= stop:
         return "arrived"
 
-    # --- 主动截图地图 + 让视觉模型规划路线（避开高山/峡谷；湖水可走）---
-    route = None
-    try:
-        wps, cells = plan_route_im(im, x, y, tx, ty)
-        if wps:
-            route = wps
-            log("🗺 地图路线规划（模型看图避高山/峡谷）：%s → 途经点 %s" % (
-                "→".join(cells), " → ".join("(%.0f,%.0f)" % p for p in wps)))
-        else:
-            log("🗺 地图路线没规划出来 → 直接朝目标方向走（路上靠视觉避障/卡住绕行）")
-    except Exception as e:
-        log("🗺 地图路线规划异常: %s → 直接朝目标走" % str(e)[:90])
-    targets = route or [(tx, ty)]
+    # --- 先走直线：不等路线规划，马上按直线方位校准朝向并开跑 ---
+    targets = [(tx, ty)]
     ti = 0
+    # --- 同时后台截图规划路线（避开高山/峡谷；湖水可走）；完成后弹窗让用户手动确认是否走规划路线 ---
+    route_state = {"status": "planning", "wps": None, "cells": None, "preview": None,
+                   "decision": None, "cancel": False, "ui_go": False, "root": None,
+                   "start": (x, y)}
+    threading.Thread(target=_route_plan_worker,
+                     args=(im, x, y, tx, ty, route_state), daemon=True).start()
+    log("🏃 先沿直线朝目标 (%.0f,%.0f) 出发（后台同时做地图路线规划，完成后弹窗确认是否走规划路线）" % (tx, ty))
 
-    # --- 先按规划路线调整朝向：探出当前朝向 → 转向第一个途经点方位，再开始奔跑 ---
+    # --- 朝向校准：探出当前朝向 → 转向直线目标方位，再开始奔跑 ---
     wanted0 = bearing(x, y, targets[0][0], targets[0][1])
-    log("🎯 第一段目标 (%d,%d) 方位 %.0f° → 先校准当前朝向并调整姿态" % (
+    log("🎯 直线目标 (%d,%d) 方位 %.0f° → 先校准当前朝向并调整姿态" % (
         int(targets[0][0] + 0.5), int(targets[0][1] + 0.5), wanted0))
-    heading, (x, y) = align_to_target(ch, x, y, wanted0)
-
-    mode = _ensure_running(ch, (x, y))
+    try:
+        heading, (x, y) = align_to_target(ch, x, y, wanted0)
+        mode = _ensure_running(ch, (x, y))
+    except Exception:
+        route_state["cancel"] = True
+        raise
     prev = (x, y)
     prev_t = time.time()
     zero = 0
@@ -909,6 +1240,48 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     it = 0
     try:
         while it < max_iters:
+            # --- 后台规划路线出结果 → 停步弹窗，用户手动确认是否采用规划路线 ---
+            st = route_state.get("status")
+            if st == "ready":
+                route_state["status"] = "asking"
+                if mode == "autorun":
+                    stop_autorun(ch)
+                    time.sleep(0.25)
+                log("🗺 规划路线已出图 → 暂停前进，弹窗等待手动确认（Enter/按钮=采用规划路线，Esc=继续直线）")
+                route_state["ui_go"] = True
+                t_pop = time.time()
+                while route_state.get("status") == "asking" and time.time() - t_pop < 180:
+                    time.sleep(0.15)
+                if route_state.get("status") == "asking":
+                    route_state["cancel"] = True
+                    log("  ! 弹窗确认超时（180s 未回应）→ 默认继续直线")
+                    for _ in range(20):
+                        time.sleep(0.1)
+                        if route_state.get("status") != "asking":
+                            break
+                    if route_state.get("status") == "asking":
+                        route_state["status"] = "reject"
+                        route_state["decision"] = "reject"
+                decision = route_state.get("decision") or (
+                    "accept" if route_state.get("status") == "accept" else "reject")
+                if mode == "autorun":
+                    ch.key(K_AUTORUN)
+                    time.sleep(0.8)
+                if decision == "accept" and route_state.get("wps"):
+                    sx0, sy0 = route_state.get("start") or (x, y)
+                    targets = remaining_route(route_state["wps"], sx0, sy0, x, y) or [(tx, ty)]
+                    ti = 0
+                    zero = 0
+                    log("🗺 采用规划路线 → 从当前位置 (%d,%d) 续接：%s" % (
+                        x, y, " → ".join("(%.0f,%.0f)" % p for p in targets)))
+                else:
+                    targets = [(tx, ty)]
+                    ti = 0
+                    log("🏃 继续直线前往目标 (%.0f,%.0f)" % (tx, ty))
+                continue
+            if st == "asking":
+                time.sleep(0.15)
+                continue
             it += 1
             # --- Alt+Z 暂停：停掉自动奔跑、原地等恢复 ---
             if pausectl.is_paused():
@@ -1084,6 +1457,7 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                                                           math.hypot(tx - prev[0], ty - prev[1])))
         return "timeout"
     finally:
+        route_state["cancel"] = True
         if mode == "autorun":
             stop_autorun(ch)
 
