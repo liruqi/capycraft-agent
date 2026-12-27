@@ -81,10 +81,9 @@ CENTER_DESK = (646, 520)       # 拖拽用的桌面坐标
 COORD_CROP = (600, 930, 780, 965)  # 客户区坐标：“玩家 x,y” 局部放大给模型读
 OCR_PROMPT = "只输出图中“玩家”后面的两个数字，用英文逗号分隔，如 81,59。不要输出其他内容。"
 PX_PER_DEG = 1.1               # 右键拖拽转向：~1.1° 每像素
-# 目标框（客户区坐标，实测自 1234x1023 客户区）：
-#   框体 x 258~373，y 83~109 是血条；顶部 y 79~92 是金色怪物名（叠在黄色血条上沿）
-TBAR = (260, 84, 372, 108)         # 目标框血条内部
-TBAR_FULL_W = 112                  # 血条满宽（像素）
+# 目标框（客户区坐标；窗口有标题栏/无边框时整体平移，竖直方向以玩家血条顶部为锚点，见 target_hp_frac）：
+#   当前窗口(1243x1025)实测目标血条内部 x 267~379（满宽 113px），y 86~109；顶部是金色怪物名
+TBAR_FULL_W = 113                  # 目标血条满宽（像素）；旧值 112 且裁剪右端漏了 7px → 满血被读成 93%
 TNAME_CROP = (260, 74, 375, 95)    # 目标框顶部名字行（金色文字叠在黄色血条上沿，按“金色”提取，不能按“黄色”）
 NAME_PROMPT = "只输出图中的中文文字（一行），不要解释，不要输出其他内容。"
 LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
@@ -97,8 +96,10 @@ TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°�
 COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 S 后退的时长（怪会追到角色正面）
 COMBAT_BACK_PRESSES = 2            # 边退边打时每批按 1 的次数（少按几下，让后退更频繁）
 VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
+PULL_GRACE_SEC = 4.0               # 按 C 拉怪后的等待窗口：这段时间内没掉血/没打中也不算战斗，过了就回到“转身/靠近/放弃”
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
-COMBAT_LOG_REFRESH_SEC = 4.0       # 左下角战斗记录最近这么久内有刷新 → 判定仍在战斗中
+COMBAT_LOG_REFRESH_SEC = 4.0       # 战斗记录/自身掉血/打中目标，最近这么久内有动静 → 仍在战斗中
+COMBAT_LOG_TRUST_SEC = 8.0         # 战斗记录只能在“自己确认过战斗”后这么久内用来延续战斗状态（别人打架也会刷战斗记录）
 COMBAT_LOG_MIN_CHANGED = 120       # 战斗记录区域高亮文字掩码变化像素 ≥ 此值才算刷新
 COMBAT_LOG_BRIGHT = 150            # 文字掩码亮度阈值（避免半透明背景里飘过的雪花/场景动画误判）
 _COMBAT_LOG_LUT = [0] * COMBAT_LOG_BRIGHT + [255] * (256 - COMBAT_LOG_BRIGHT)
@@ -150,24 +151,65 @@ def combat_log_changed(prev, cur, min_px=COMBAT_LOG_MIN_CHANGED):
         return False
 
 
+def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
+    """是否仍在战斗中。判定只认“自己确认过”的战斗信号：
+    - 自身掉血（last_hurt_ts）或 自己打中了目标（last_hit_ts）→ 强信号，4s 内算战斗；
+    - 战斗记录刷新（last_log_ts）是弱信号：附近其他玩家打架也会刷屏（实测聊天栏全是别人的战斗记录），
+      所以只有在最近 8s 内出现过强信号时才允许用它延续战斗状态，绝不单凭刷屏进入战斗。"""
+    strong = max(last_hurt_ts, last_hit_ts)
+    if now - strong < COMBAT_LOG_REFRESH_SEC:
+        return True
+    if strong <= 0.0:
+        return False
+    return (now - last_log_ts) < COMBAT_LOG_REFRESH_SEC and (now - strong) < COMBAT_LOG_TRUST_SEC
+
+
 # ---------------- 画面检测 ----------------
+
+def _hp_orange(c):
+    """玩家血条（德鲁伊职业色橙棕，实测 (194,95,8)）。"""
+    r, g, b = c
+    return r > 140 and 45 < g < 190 and b < 80 and r - g > 28
+
+
+def _player_bar_top(px, W, H):
+    """玩家血条带最上面一行 y（找不到返回 83）。左上角区域里只有这一条又宽又厚的橙色横带。"""
+    rows = []
+    for y in range(45, min(140, H)):
+        xs = [x for x in range(76, min(232, W)) if _hp_orange(px[x, y])]
+        if len(xs) >= 3:
+            rows.append((y, xs))
+    if not rows:
+        return 83
+    bands = []
+    cur = [rows[0]]
+    for r in rows[1:]:
+        if r[0] - cur[-1][0] <= 2:
+            cur.append(r)
+        else:
+            bands.append(cur)
+            cur = [r]
+    bands.append(cur)
+    band = max(bands, key=lambda b: (len(b), max(len(xs) for _, xs in b)))
+    if len(band) < 6:
+        return 83
+    return band[0][0]
+
 
 def hp_fraction(im):
     """玩家头像框血量比例：动态找左上角最靠上的橙色血条（不依赖固定坐标）。
     血条中间有分隔线和“xx%”文字，所以按行统计橙色像素找血条带，取每行橙色最左/最右的中位数
-    作为填充段；向右扫描到灰色边框列作为血条右端。"""
+    作为填充段；向右扫描到灰色边框列作为血条右端。
+    注意：搜索 x 必须限制在 76..232 —— 左边的金色精英龙边框和右边的目标框都有橙色/红色像素，
+    之前 x 60..245 把目标框左边框也算进来，血条右端会跳到目标框边框，100% 被误读成 70%~83%。"""
     im = im.convert("RGB")
     px = im.load()
     W, H = im.size
 
-    def orange(c):
-        r, g, b = c
-        return r > 140 and 45 < g < 190 and b < 80 and r - g > 28
-
     rows = []
-    for y in range(48, min(135, H)):
-        xs = [x for x in range(60, min(245, W)) if orange(px[x, y])]
-        if len(xs) >= 35:
+    for y in range(45, min(140, H)):
+        xs = [x for x in range(76, min(232, W)) if _hp_orange(px[x, y])]
+        if len(xs) >= 3:                 # 低血量时血条只剩几个像素宽也必须能认出来
             rows.append((y, xs))
     if not rows:
         return 0.0
@@ -180,42 +222,53 @@ def hp_fraction(im):
             bands.append(cur)
             cur = [r]
     bands.append(cur)
-    band = bands[0]          # 最靠上的橙色带 = 玩家血条
+    # 血条带是“又高又宽”的那条（约 18 行高）；图标/边框噪点带只有 1~5 行，不能按最靠上取
+    band = max(bands, key=lambda b: (len(b), max(len(xs) for _, xs in b)))
+    if len(band) < 6:
+        return 0.0
     mins = sorted(min(xs) for _, xs in band)
     maxs = sorted(max(xs) for _, xs in band)
     x0 = mins[len(mins) // 2]
     x1 = maxs[len(maxs) // 2]
     clean_ys = [y for y, xs in band if max(xs) <= x1 + 3] or [y for y, _ in band]
     xe = x1
-    for x in range(x1 + 1, min(x0 + 300, W)):
+    for x in range(x1 + 1, min(x0 + 128, W)):
         col = [px[x, y] for y in clean_ys]
         grey = sum(1 for c in col if max(c) - min(c) < 26 and 90 < max(c) < 215)
         if grey >= max(2, len(col) // 2):
             xe = x - 1
             break
         xe = x
-    if xe <= x0:
+    if xe <= x0 or x1 <= x0:
         return 0.0
     return round(min(1.0, (x1 - x0 + 1) / (xe - x0 + 1)), 2)
 
 
 def target_hp_frac(im):
-    """目标框血条剩余比例（纯红填充的水平跨度 / 满宽）；没选中目标或目标死亡 ≈ 0。
-    注意：真实血条填充是纯红（g、b 都 ≈0，如 (120,0,0)/(209,0,0)）；
-    没选中目标时 TBAR 区域露出的是东瘟疫红褐色地形 (104,55,29)（g≈55、b≈30），
-    旧判定 g<70、b<70 会把地形当成满血血条 → 误判“已选中目标”，必须卡 g、b <= 25。"""
-    reg = im.convert("RGB").crop(TBAR)
-    px = reg.load()
-    cols = {}
-    for y in range(reg.height):
-        for x in range(reg.width):
+    """目标框血条剩余比例（纯红填充的水平跨度 / 满宽 113px）；没选中目标或目标死亡 ≈ 0。
+    注意：真实血条填充是纯红（g、b 都 ≈0，如 (178,0,0)/(114,0,0)）；
+    没选中目标时区域露出的是东瘟疫红褐色地形 (104,55,29)（g≈55、b≈30），
+    旧判定 g<70、b<70 会把地形当成满血血条 → 误判“已选中目标”，必须卡 g、b <= 25。
+    竖直位置以玩家血条顶部为锚点（窗口有无标题栏时整体平移），x 放宽到 228..430 包住整个目标框。"""
+    im = im.convert("RGB")
+    px = im.load()
+    W, H = im.size
+    py0 = _player_bar_top(px, W, H)
+    y0, y1 = max(0, py0 - 6), min(H, py0 + 34)
+    x0, x1 = 228, min(430, W)
+    cols = set()
+    xs = []
+    for y in range(y0, y1):
+        row = []
+        for x in range(x0, x1):
             r, g, b = px[x, y]
             if r >= 85 and g <= 25 and b <= 25 and r - g >= 60:
-                cols.setdefault(y, []).append(x)
-    rows = [ys for ys in cols.values() if len(ys) >= 2]
-    if len(rows) < 2:                 # 至少 2 行有红像素才算血条填充
+                row.append(x)
+        if len(row) >= 2:
+            cols.add(y)
+            xs.extend(row)
+    if len(cols) < 2:                 # 至少 2 行有红像素才算血条填充
         return 0.0
-    xs = [x for ys in rows for x in ys]
     return round(min(1.0, (max(xs) - min(xs) + 1) / float(TBAR_FULL_W)), 3)
 
 
@@ -1483,6 +1536,8 @@ def main():
     fight_hp0 = None       # 首次打中目标时的自身血量
     fight_thp0 = None      # 首次打中目标时的目标血量
     last_drop_ts = 0.0     # 最近一次目标掉血的时间（用于判断“最近还在稳定输出”）
+    last_our_hit_ts = 0.0  # 最近一次“自己打中目标”（目标掉血）的时间：战斗强信号
+    last_pull_ts = 0.0     # 最近一次按 C 拉怪的时间（拉怪后短暂等待，没掉血/没打中就不算战斗）
     if heal_hp > 0:
         log("回血开启：HP < %d%% 时（启动/战斗结束/逃跑后/脱战）→ 变人形、F1 选自己、人形态按 %s 回血，回完变回猎豹" % (
             int(heal_hp * 100), K_HUMAN_HEAL), lp)
@@ -1538,15 +1593,15 @@ def main():
         cur_mask = combat_log_mask(im)
         if combat_log_changed(prev_log_mask, cur_mask):
             last_log_ts = now
-            if now - last_log_log > 6.0:
+            if (now - max(last_hurt_ts, last_our_hit_ts)) < COMBAT_LOG_TRUST_SEC and now - last_log_log > 6.0:
                 log("  ! 战斗记录刷新 → 仍在战斗中", lp)
                 last_log_log = now
         if cur_mask is not None:
             prev_log_mask = cur_mask
         last_combat_ts = max(last_hurt_ts, last_log_ts)
-        in_combat = (now - last_combat_ts) < COMBAT_LOG_REFRESH_SEC   # 最近战斗记录有刷新/掉过血 = 正在战斗
-        stable = (now - last_combat_ts) >= HEAL_STABLE_SEC            # 最近 2s 没有战斗动静 → 可以停下来回血
-        in_fight_now = bool(in_combat or was_fighting or engaged or hit_ok)   # 当前处于战斗中
+        in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标为准，战斗记录只在已确认战斗后延续
+        stable = (now - max(last_hurt_ts, last_our_hit_ts)) >= HEAL_STABLE_SEC  # 最近 2s 没有战斗动静 → 可以停下来回血
+        in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
         alive = target_alive(im)
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
@@ -1714,7 +1769,9 @@ def main():
                 continue
             fresh_pull = True
             was_fighting = True
-            engaged = True          # 视为已进入战斗：本批直接按 1，不再等反馈
+            last_pull_ts = time.time()     # 拉怪后给一个短暂等待窗口；不直接算“已进入战斗”，以实际掉血/打中为准
+            hit_presses = 0
+            no_dmg_batches = 0
             # 不 continue：落入下面 alive 分支，同一轮立即执行攻击批次
 
         # 1) 已确认且活着的目标 → 按 1 攻击；
@@ -1734,7 +1791,9 @@ def main():
                     continue
                 log("  ! 变回猎豹失败（形态=%s，可能没法力）→ 先用当前形态打" % f2, lp)
             tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
-            in_fight = in_combat or engaged or hit_ok
+            # 拉怪后的短暂等待窗口（按 C 可能打空/够不到远处目标）：先原地按 1 等怪物过来，过了窗口还没反应就不算战斗
+            pull_grace = fresh_pull or (last_pull_ts > 0 and (time.time() - last_pull_ts) < PULL_GRACE_SEC)
+            in_fight = in_combat or engaged or hit_ok or pull_grace
             if (not fresh_pull) and tbar is not None:
                 last_bar = (tbar[0], tbar[1])
                 if not in_fight and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
@@ -1754,7 +1813,7 @@ def main():
                     continue
             # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
             # 每隔一轮用左键拖拽调整镜头视角（视野被树木/建筑/地形遮挡时换角度）
-            backpedal = in_fight and (not hit_ok) and (not fresh_pull)   # 刚拉怪这一批先直接按 1，不耽误第一下攻击
+            backpedal = (in_combat or engaged) and (not hit_ok) and (not fresh_pull) and (not pull_grace)   # 刚拉怪/等待期间先直接按 1，不后退
             if backpedal:
                 r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                 if not r.get("ok"):
@@ -1790,6 +1849,7 @@ def main():
             if dropped:
                 t_hp_min = t_hp2
                 last_drop_ts = time.time()
+                last_our_hit_ts = last_drop_ts      # 自己确实打中了目标 = 战斗强信号
             if hurt:
                 p_hp_min = hp2
 
@@ -1821,9 +1881,9 @@ def main():
                     log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 已进入战斗：不左右转，边打边按 S 后退让怪追到正面" % (
                         t_hp2 * 100, hp2 * 100), lp)
 
-            # 当前是否仍在战斗中（以战斗记录刷新 / 自身掉血为准；刚受伤也算）
-            in_combat_now = bool(hurt or engaged or
-                                 (time.time() - max(last_hurt_ts, last_log_ts)) < COMBAT_LOG_REFRESH_SEC)
+            # 当前是否仍在战斗中（只认自身掉血 / 打中目标；战斗记录只在已确认战斗后 8s 内延续）
+            in_combat_now = bool(hurt or dropped or
+                                 combat_active(time.time(), last_hurt_ts, last_our_hit_ts, last_log_ts))
 
             # 战斗中只考虑“打”或“跑（低血量才能跑）”：除非满足上面的低血量逃跑条件，
             # 否则即使判定打不过 / 精英 add / 打不到，也不逃跑、不 Esc 换目标，坚持把当前目标打完。
@@ -1919,10 +1979,12 @@ def main():
                     log("  按 1 没伤害（目标HP %d%%）→ 已击中过目标：停止后退/转身，原地继续按 1（第 %d 次）" % (
                         t_hp2 * 100, fix_n), lp)
                     combat_view_tweak(ch, lp, fix_n)
-                elif in_combat or engaged:
-                    # 已进入战斗/正在被怪打，但还没打中过目标：不左右转，下一轮继续 S 后退 + 左键拖视角 + 按 1
-                    log("  按 1 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不左右转：继续边打边按 S 后退，让怪追到正面（第 %d 次）" % (
-                        t_hp2 * 100, hp2 * 100, fix_n), lp)
+                elif in_combat or engaged or pull_grace:
+                    # 已进入战斗/正在被怪打/刚拉怪，但还没打中过目标：不左右转，下一轮继续边打边按 S 后退 + 左键拖视角 + 按 1
+                    log("  按 1 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不左右转：%s（第 %d 次）" % (
+                        t_hp2 * 100, hp2 * 100,
+                        "拉怪等待中，原地继续按 1 等怪追到正面" if (pull_grace and not (in_combat or engaged)) else "继续边打边按 S 后退，让怪追到正面",
+                        fix_n), lp)
                 else:
                     # 还没进战斗、也没打中：可能是真的够不到/被挡 → 原逻辑：转身正对 / 靠近 / 转圈找
                     tb_now = (nearest_bar(bars2, last_bar, maxd=260) if last_bar else None) or (bars2[0] if bars2 else None)
@@ -1955,6 +2017,9 @@ def main():
             kills += 1
             log("  目标死亡（本轮共按 1 x%d，累计击杀 %d）" % (presses, kills), lp)
             was_fighting = False
+            last_our_hit_ts = 0.0   # 目标已死：清掉战斗强信号，避免附近别人打架的战斗记录让我们误以为还在战斗
+            last_hurt_ts = 0.0
+            last_log_ts = 0.0
             need_loot = True
             loot_anchor = last_bar or CENTER
             presses = 0
