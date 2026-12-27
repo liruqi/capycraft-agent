@@ -12,7 +12,7 @@
     路线校验为合法相邻格子序列后，按拐点格中心作为途经点依次走；
   - 奔跑中每 N 轮关地图截画面问视觉模型（选择题）正前方近处是否被陡坡/大树/岩石挡住 → 有就提前向侧方转 75° 前进一段绕开；
   - 连续几轮没位移（卡住）→ 关地图截图问模型往 left/right/back 绕 → 转向并前进一段后继续；自动奔跑连卡 2 次则切 W 分段前进；
-  - 奔跑中每隔约 8s 按一次 `H`（人形态加速奔跑，`config.json` 的 `keys.sprint` 可改键）；
+  - 人形态按 `H` 原野疾驰加速奔跑：只按一次，靠右上角 buff 图标判断是否生效（图标在就不重复按，消失了才再按）；`config.json` 的 `keys.sprint` 可改键；
   - 到目标 1.6 单位内停跑；
   - 顺带在地图上找黄色 “?” 任务完成图标，跟插件坐标预测的位置对照。
 """
@@ -26,6 +26,8 @@ import sys
 import time
 import urllib.request
 
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 import cfg
@@ -46,7 +48,7 @@ K_TURN_R = cfg.key("turn_right")
 K_AUTORUN = cfg.key("autorun")
 K_JUMP = cfg.key("jump")
 K_MAP = cfg.key("map")
-K_SPRINT = cfg.key("sprint")          # 人形态加速奔跑（默认 H）
+K_SPRINT = cfg.key("sprint")          # 原野疾驰（人形态按 H 加速奔跑，出现右上角 buff 图标，过期才再按）
 
 # 地图标定（东瘟疫之地默认“地区”视图，客户区 1234×1019）
 X_A, X_B = 0.0835, -3.95
@@ -375,9 +377,135 @@ def _safety_escape(ch, why="引到怪"):
 
 VISION_EVERY = 4                 # 奔跑中每 N 轮主动做一次视觉避障检测
 VISION_MIN_SEC = 9.0             # 两次主动检测至少间隔秒数
-SPRINT_EVERY_SEC = 8.0           # 人形态加速奔跑（按 H）的间隔秒数
 WAYPOINT_STOP = 2.6              # 中间途经点到达判定（单位，可粗一些）
 AVOID_PROMPT_TIME = 140          # 单次视觉模型超时（秒）
+
+# ---- 原野疾驰（人形态按 H 加速奔跑）：按一次，施法成功后右上角出现 buff 图标；图标还在就不重复按，消失了再按 ----
+SPRINT_ZONE_REL = (0.64, 0.015, 0.865, 0.34)   # 右上角小地图左侧 buff 图标区（相对窗口宽高的比例）
+SPRINT_POLL_SEC = 1.2            # 检查 buff 图标的间隔（秒）
+SPRINT_RETRY_SEC = 6.0           # 按了 H 但没看到 buff 图标（冷却中/没生效）→ 隔这么久再试
+SPRINT_MATCH_TH = 14.0           # 模板匹配平均绝对灰度差阈值（实机：生效时 ~0，消失后 ~31）
+_SPRINT = {"tpl": None, "cx": 0, "cy": 0, "last_poll": 0.0, "last_press": 0.0,
+           "active": False, "miss": 0}
+
+
+def _sprint_zone(im):
+    w, h = im.size
+    x0, y0, x1, y1 = SPRINT_ZONE_REL
+    return int(w * x0), int(h * y0), int(w * x1), int(h * y1)
+
+
+def _sprint_find(im, tpl, cx, cy, rx=60, ry=80):
+    """在右上角 buff 区（上次图标位置 ±rx/±ry）滑窗匹配模板；返回 (最小平均灰度差, (x,y))"""
+    g = np.asarray(im.convert("L"), dtype=np.float32)
+    H, W = g.shape
+    th, tw = tpl.shape
+    zx0, zy0, zx1, zy1 = _sprint_zone(im)
+    sx0, sy0 = max(zx0, cx - rx), max(zy0, cy - ry)
+    sx1, sy1 = min(zx1, cx + rx + tw), min(zy1, cy + ry + th)
+    if sx1 - sx0 < tw or sy1 - sy0 < th:
+        return 999.0, None
+    win = g[sy0:sy1, sx0:sx1]
+    sw = sliding_window_view(win, (th, tw))
+    d = np.abs(sw - tpl).mean(axis=(2, 3))
+    i = np.unravel_index(int(np.argmin(d)), d.shape)
+    return float(d.min()), (sx0 + int(i[1]), sy0 + int(i[0]))
+
+
+def _sprint_learn_icon(before, after):
+    """对比按 H 前后的右上角：新出现的方形 buff 图标 → (灰度模板, x, y)；没新图标返回 None"""
+    if before.size != after.size:
+        return None
+    a = np.asarray(before.convert("L"), dtype=np.float32)
+    b = np.asarray(after.convert("L"), dtype=np.float32)
+    zx0, zy0, zx1, zy1 = _sprint_zone(after)
+    m = np.abs(a - b)[zy0:zy1, zx0:zx1] > 30.0
+    if int(m.sum()) < 100:
+        return None
+    rows = np.where(m.sum(axis=1) >= 8)[0]
+    if len(rows) == 0:
+        return None
+    segs = []
+    s = p = int(rows[0])
+    for y in rows[1:]:
+        y = int(y)
+        if y - p > 1:
+            segs.append((s, p))
+            s = y
+        p = y
+    segs.append((s, p))
+    for r0, r1 in segs:                       # 从上往下找：图标是近方形块，下面的 "N/A" 文字块太扁会跳过
+        cols = np.where(m[r0:r1 + 1].sum(axis=0) >= 8)[0]
+        if len(cols) == 0:
+            continue
+        c0, c1 = int(cols.min()), int(cols.max())
+        bw, bh = c1 - c0 + 1, r1 - r0 + 1
+        if 16 <= bw <= 64 and 16 <= bh <= 64 and abs(bw - bh) <= 8:
+            ix0, iy0 = zx0 + c0 + 2, zy0 + r0 + 2      # 去掉边框 2px 取内部
+            ix1, iy1 = zx0 + c1 - 1, zy0 + r1 - 1
+            if ix1 - ix0 < 10 or iy1 - iy0 < 10:
+                continue
+            return b[iy0:iy1, ix0:ix1].copy(), ix0, iy0
+    return None
+
+
+def sprint_update(ch, im):
+    """原野疾驰（人形态按 H）：施法成功后右上角会出现 buff 图标 → 图标在就不重复按；
+    图标消失（buff 到期）才再按一次。返回当前是否生效。"""
+    st = _SPRINT
+    now = time.time()
+    if now - st["last_poll"] < SPRINT_POLL_SEC:
+        return st["active"]
+    st["last_poll"] = now
+    tpl = st["tpl"]
+    if tpl is not None:
+        sc, loc = _sprint_find(im, tpl, st["cx"], st["cy"])
+        if sc < SPRINT_MATCH_TH:
+            if not st["active"]:
+                log("  ⚡ 原野疾驰 buff 生效中（图标匹配 %.1f）→ 不重复按 %s" % (sc, str(K_SPRINT).upper()))
+            st["active"] = True
+            st["miss"] = 0
+            if loc:
+                st["cx"], st["cy"] = loc
+            return True
+        st["miss"] += 1
+        if st["active"] and st["miss"] < 2:          # 单帧没对上（特效/遮挡）先等下一轮确认
+            return True
+        if st["active"]:
+            log("  ⏳ 原野疾驰 buff 图标消失（匹配差 %.1f）→ 重新按 %s" % (sc, str(K_SPRINT).upper()))
+        st["active"] = False
+    # 不在 buff 中：按 H 发动（距上次按键至少 SPRINT_RETRY_SEC，避免冷却中狂按）
+    if now - st["last_press"] >= SPRINT_RETRY_SEC:
+        st["last_press"] = now
+        if not q_tap(ch, K_SPRINT):
+            log("  ! 原野疾驰按键 %s 发送失败" % str(K_SPRINT).upper())
+            return False
+        time.sleep(0.9)
+        time.sleep(0.5)
+        im3 = grab()                       # 施法后等 0.9+0.5s 取图，避开刚按下的转圈特效
+        if tpl is None:
+            got = _sprint_learn_icon(im, im3)
+            if got:
+                t, x, y = got
+                st.update(tpl=t, cx=x, cy=y, active=True, miss=0)
+                log("  ⚡ 原野疾驰发动成功（按 %s）→ 右上角出现 buff 图标 [%dx%d @%d,%d]，生效中不重复按" % (
+                    str(K_SPRINT).upper(), t.shape[1], t.shape[0], x, y))
+                return True
+            log("  ⚡ 按了 %s（原野疾驰）但右上角没看到新 buff 图标（冷却中/未生效？%.0fs 后再试）" % (
+                str(K_SPRINT).upper(), SPRINT_RETRY_SEC))
+            return False
+        sc, loc = _sprint_find(im3, tpl, st["cx"], st["cy"])
+        if sc < SPRINT_MATCH_TH:
+            st["active"] = True
+            st["miss"] = 0
+            if loc:
+                st["cx"], st["cy"] = loc
+            log("  ⚡ 原野疾驰发动成功（按 %s）→ buff 图标已出现，生效中不重复按" % str(K_SPRINT).upper())
+            return True
+        log("  ⚡ 按了 %s（原野疾驰）但没看到 buff 图标（冷却中？%.0fs 后再试）" % (
+            str(K_SPRINT).upper(), SPRINT_RETRY_SEC))
+        return False
+    return bool(st["active"])
 
 FRONT_PROMPT = (
     "这是《魔兽世界》游戏画面，角色在画面中央偏下、面朝屏幕正前方。"
@@ -633,7 +761,7 @@ def plan_route_im(im, sx, sy, tx, ty):
 
 
 def ensure_humanoid(ch):
-    """人形态才能按 H 加速奔跑：寻路前若在猎豹/熊形态，先按形态键变回人形（失败不影响寻路）"""
+    """原野疾驰（H）只能人形态用：寻路前若在猎豹/熊形态，先按形态键变回人形（失败不影响寻路）"""
     try:
         im = grab()
         if nv.map_parchment_frac(im) > 0.5:      # 地图挡住头像框 → 先关掉看形态
@@ -644,7 +772,7 @@ def ensure_humanoid(ch):
         f = farm.form_of(im)
         if f not in ("cat", "bear"):
             if f == "humanoid":
-                log("  形态=人形 → 寻路中可按 %s 加速奔跑" % str(K_SPRINT).upper())
+                log("  形态=人形 → 可按 %s 原野疾驰加速奔跑（看右上角 buff 图标，过期才再按）" % str(K_SPRINT).upper())
             return
         keys = cfg.hotkey("form_cat") if f == "cat" else cfg.hotkey("form_bear")
         ok = False
@@ -665,7 +793,7 @@ def ensure_humanoid(ch):
 
 def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     """自动寻路到地图坐标 (tx,ty)。返回 "arrived" / "timeout" / "combat" / "error"。
-    出发前：若在猎豹/熊形态先切回人形（可按 H 加速奔跑）；
+    出发前：若在猎豹/熊形态先切回人形（可按 H 原野疾驰加速奔跑，按一次有 buff 图标，过期才再按）；
     开始时先把地图截图+格子网格交给视觉模型规划路线（避开高山/峡谷、水面可走）；
     奔跑中定期用视觉模型看前方障碍主动绕行；卡住时问模型往哪边绕。"""
     ensure_humanoid(ch)
@@ -722,7 +850,6 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     detour_n = 0
     stuck_times = 0
     last_vision_t = 0.0
-    last_sprint_t = 0.0
     t0 = time.time()
     it = 0
     try:
@@ -866,11 +993,8 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                     info.get("front") or "?", info.get("reason") or ""))
                 if was_open:
                     reopen_map(ch)
-            # --- 人形态加速奔跑：周期性按 H 保持加速（不加冷却也要持续按，buff 会过期）---
-            if time.time() - last_sprint_t >= SPRINT_EVERY_SEC:
-                last_sprint_t = time.time()
-                if q_tap(ch, K_SPRINT):
-                    log("  ⚡ 人形态加速奔跑（按 %s）" % str(K_SPRINT).upper())
+            # --- 原野疾驰（人形态按 H）：按一次后看右上角 buff 图标，图标还在就不重复按，消失了再按 ---
+            sprint_update(ch, im)
             # --- 转向 ---
             if heading is not None:
                 err = ang_diff(wanted, heading)

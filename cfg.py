@@ -66,7 +66,7 @@ DEFAULTS = {
         "form_bear": "",
         "form_cat": "",
         "form_travel": "",
-        "sprint": "",                # 人形态加速奔跑（默认 h；寻路时周期性按）
+        "sprint": "",                # 原野疾驰：人形态加速奔跑（默认 h；按一次看右上角 buff 图标，过期才再按）
         # ---- 常驻 buff（farm.py 脱战自动补；其他职业 buff 为预留位，填好键后把 buffs.list 对应项 enabled 改 true）----
         "buff_motw": "",            # 德鲁伊：野性印记
         "buff_thorns": "",          # 德鲁伊：荆棘术
@@ -111,7 +111,7 @@ ROLE_ACTIONS = {
     "form_bear": ("SHAPESHIFTBUTTON1", "ctrl+f1"),
     "form_cat": ("SHAPESHIFTBUTTON3", "ctrl+f3"),
     "form_travel": ("SHAPESHIFTBUTTON4", "ctrl+f4"),
-    "sprint": (None, "h"),        # 人形态加速奔跑：用户自定义键，默认 H（不查游戏绑定）
+    "sprint": (None, "h"),        # 原野疾驰（人形态加速奔跑）：用户自定义键，默认 H（不查游戏绑定）
     # 常驻 buff：6 = 动作条 6；g 是用户自己绑的技能键（不查游戏绑定，避免与 TARGETLASTHOSTILE 等冲突）
     "buff_motw": ("ACTIONBUTTON6", "6"),
     "buff_thorns": (None, "g"),
