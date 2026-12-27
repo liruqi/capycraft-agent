@@ -100,6 +100,7 @@ K_HUMAN_HEAL = K_ATTACK             # 人形态动作条 1 号位是治疗法术
 K_CLAW = cfg.key("combo_claw")       # 猎豹形态：4 爪击（攒连击点）
 K_BITE = cfg.key("combo_bite")       # 猎豹形态：2 凶猛撕咬（消耗连击点）
 K_FAERIE = K_PULL                    # c 精灵火：起手 + 每 40s 补一次（也是拉怪技能）
+K_QUEST = cfg.key("quest_log")        # 任务日志（按一下打开，再按一下关闭；读任务进度用）
 COMBO_KEYS = (K_CLAW, K_CLAW, K_CLAW, K_CLAW, K_BITE)   # 猎豹输出循环：4×爪击 → 2×凶猛撕咬，循环
 COMBO_DESC = "%s(爪击)×4 + %s(凶猛撕咬)×1" % (K_CLAW, K_BITE)
 
@@ -910,6 +911,27 @@ def right_click(ch, x, y):
                                     "button": "right", "count": 1})
 
 
+def right_click_client(ch, x, y, lp=None):
+    """在游戏客户区 (x, y) 处右键单击（拾取尸体）：直接鼠标事件（SetCursorPos + mouse_event，毫秒级，不依赖 NOCA）
+    优先；窗口不在前台/直发失败时回退 NOCA /mouse/click。返回是否成功。"""
+    dx, dy = desk(x, y)
+    try:
+        if noca.foreground()[0] == HWND:
+            _user32.SetCursorPos(int(dx), int(dy))
+            time.sleep(0.03)
+            _user32.mouse_event(0x0008, 0, 0, 0, 0)      # MOUSEEVENTF_RIGHTDOWN
+            time.sleep(0.05)
+            _user32.mouse_event(0x0010, 0, 0, 0, 0)      # MOUSEEVENTF_RIGHTUP
+            return True
+    except Exception as e:
+        if lp:
+            log("  ! 直发鼠标右键 (%d,%d) 失败: %s → 回退 NOCA" % (x, y, str(e)[:50]), lp)
+    try:
+        return bool(right_click(ch, dx, dy).get("ok"))
+    except Exception:
+        return False
+
+
 def ensure_fg(max_wait=180, lp=None):
     """游戏窗口不在前台（被别的窗口抢了焦点）时等待并定期尝试切回游戏窗口，最多 max_wait 秒。返回是否在前台"""
     t0 = time.time()
@@ -1029,12 +1051,13 @@ def read_position(ch, lp):
 # ---------------- 拾取 ----------------
 
 def loot_points(anchor):
-    """尸体可能的屏幕位置（客户区坐标）：最后看到的血条位置下方 + 屏幕中心附近"""
+    """尸体可能的屏幕位置（客户区坐标）：最后看到的血条位置下方（尸体在名字板下方）+ 屏幕中心（角色正前方）附近。
+    游戏自动拾取一直开着：右键点中尸体一次就自动拾取全部，所以只列最可能的少数点位（快速直发右键，不再 12 点位慢慢试探）。"""
     pts = []
     ax, ay = anchor if anchor else CENTER
-    for dx, dy in ((0, 45), (0, 75), (-30, 60), (30, 60), (-60, 85), (60, 85)):
+    for dx, dy in ((0, 45), (0, 70), (-25, 55), (25, 55)):
         pts.append((ax + dx, ay + dy))
-    for dx, dy in ((0, 20), (0, 50), (-35, 35), (35, 35), (-60, 60), (60, 60)):
+    for dx, dy in ((0, 20), (0, 50)):
         pts.append((CENTER[0] + dx, CENTER[1] + dy))
     out = []
     for x, y in pts:
@@ -1048,34 +1071,13 @@ def loot_points(anchor):
     return out
 
 
-def chat_loot_confirm(im, lp):
-    """用本地小模型看左下角聊天框，判断最近是否出现“你获得了/拾取”提示"""
-    prompt = "这是魔兽世界左下角聊天框截图。最近几行里是否出现“你获得了”或“拾取”相关字样？只输出 是 或 否。"
-    try:
-        c = im.convert("RGB").crop((0, 840, 560, 1015))
-        c = c.resize((c.width * 2, c.height * 2), Image.LANCZOS)
-        buf = io.BytesIO()
-        c.save(buf, "PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        payload = {"model": MODEL,
-                   "messages": [{"role": "user", "content": prompt, "images": [b64]}],
-                   "stream": False, "options": {"temperature": 0, "num_ctx": 1024, "num_predict": 6}}
-        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            txt = json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
-        log("  聊天框 OCR: %r" % (txt[:20],), lp)
-        return txt[:1] == "是"
-    except Exception as e:
-        log("  聊天框 OCR 失败: %s" % str(e)[:80], lp)
-        return False
-
-
 def loot_corpse(ch, lp, anchor, tag="loot"):
-    """在尸体附近右键拾取：多点位右键（若开了自动拾取，点中尸体即拾取全部）。
-    右键后截图存 shots/farm_<tag>_last.png，并用本地模型读聊天框确认是否出现拾取提示。"""
+    """在尸体附近快速右键拾取：自动拾取一直开着（右键点中尸体即自动拾取全部），所以直发鼠标右键逐点位快速点
+    （毫秒级，失败/不在前台才回退 NOCA），每点间隔 0.28s；正在掉血/挨打立刻中断返回。
+    不再用模型读聊天框确认（之前 12 点位 NOCA 右键 + 最长 60s 模型请求会卡 ~80s：这期间挨打/半血都干等，
+    而且之前提示“没开自动拾取”是错的，自动拾取一直开着）。"""
     pts = loot_points(anchor)
-    log("  右键拾取：锚点 %s，尝试 %d 个点位" % (str(anchor), len(pts)), lp)
+    log("  右键拾取（自动拾取已开）：锚点 %s，快速点 %d 个点位" % (str(anchor), len(pts)), lp)
     for x, y in pts:
         if being_hurt(2.5):
             log("  ! 拾取期间正在掉血/挨打 → 立刻中断拾取，马上反击", lp)
@@ -1083,24 +1085,18 @@ def loot_corpse(ch, lp, anchor, tag="loot"):
         if not ensure_fg(30, lp):
             log("    游戏窗口长时间不在前台 → 中止本次拾取", lp)
             break
-        dx, dy = desk(x, y)
-        r = right_click(ch, dx, dy)
-        if not r.get("ok"):
-            log("    右键(%d,%d) 失败: %s" % (x, y, str(r)[:80]), lp)
-            ch.state = None
-            ch.refresh()
+        if not right_click_client(ch, x, y, lp):
+            log("    右键(%d,%d) 失败 → 试下一个点位" % (x, y), lp)
             continue
-        time.sleep(0.55)
-    im = mn.grab()
-    im.save(os.path.join(HERE, "shots", "farm_%s_last.png" % tag))
+        time.sleep(0.28)
+    try:
+        mn.grab().save(os.path.join(HERE, "shots", "farm_%s_last.png" % tag))
+    except Exception:
+        pass
     if being_hurt(2.5):
-        log("  ! 拾取期间正在掉血/挨打 → 不等聊天框确认，马上反击", lp)
+        log("  ! 拾取期间正在掉血/挨打 → 立刻中断拾取，马上反击", lp)
         return False
-    if chat_loot_confirm(im, lp):
-        log("  聊天框确认：拾取成功", lp)
-        return True
-    log("  聊天框未读到拾取提示（可能没开自动拾取 / 尸体不在此处）", lp)
-    return False
+    return True
 
 
 # ---------------- 战斗 ----------------
@@ -2628,6 +2624,213 @@ def travel_to(ch, tx, ty, lp, max_iters=10, walk_ms=8000, stop=2.5):
     return "timeout"
 
 
+# ---------------- 任务进度（读任务日志 OCR：哪些目标怪已打完、哪些没打完；只去未完成怪的刷新区域） ----------------
+
+QUEST_PROGRESS_ENABLED = bool(cfg.get("quest.progress_enabled", True))
+QUEST_PROGRESS_REFRESH_SEC = max(15.0, min(600.0, float(cfg.get("quest.progress_refresh_sec", 60))))
+QUEST_PROGRESS_DIRTY_MIN_SEC = max(3.0, min(120.0, float(cfg.get("quest.progress_kill_cooldown_sec", 20))))
+QUEST_AREA_NEAR_RADIUS = max(3.0, min(40.0, float(cfg.get("quest.area_near_radius", 10.0))))
+                                   # 当前坐标到最近“未完成怪刷新区域”的距离（格）：超过它就算不在需要打的怪区域
+
+_QUEST_COUNT_RE = re.compile(r"(\d+)\s*[/／]\s*(\d+)")
+_QUEST_PROGRESS_VERB_RE = re.compile(
+    r"(?:已?杀死|已?击杀|已?消灭|已?杀掉|已?收集|已?取得|已?获取|已?得到|已?找回|已?解救|已?治疗|已?护送|已?使用)\s*[:：]?\s*")
+
+
+def _quest_norm_name(s):
+    """任务进度里的名字归一化：去空白/标点/括号"""
+    return re.sub(r"[\s【】\[\]（）()：:，,。.、!！?？\"'“”‘’\-–—]", "", str(s or "")).lower()
+
+
+def parse_quest_progress(lines, mob_names):
+    """任务日志 OCR 行 → {怪名: {"done": int, "need": int, "complete": bool, "raw": [行]}}
+    识别这些进度行：
+      “已杀死瘟疫幼犬：20/20（完成）”“已杀死瘟疫犬：2/5”“已杀死狂怒的瘟疫犬：0/5”
+      “瘟疫猎犬 6/13”“- 腐肉虫 20/20 (完成)”
+    - 一行可能被 OCR 把左右两栏拼在一起（如“冬泉谷 已杀死瘟疫犬：2/5”）：所以对行内每个 (\d+)/(\d+) 都单独解析，
+      前一段文字从上一个分数末尾截到本分数；名字优先取“已杀死/已收集…”动词后面那段（不被左栏文字污染）；
+      没有动词时整体匹配，整体不够像再试最后一个空白分段（左右合并时左栏名在前）；
+    - 与 mob_names 做相似度匹配（OCR 会少字/错字：“已杀死疫幼犬：20/20”仍能匹配“瘟疫幼犬”；按最高相似度，
+      “狂怒的瘟疫犬”不会配成“瘟疫犬”）；
+    - complete = done>=need 或分数附近（后 10 / 前 8 字符内）有“完成”（排除“未完成”）；
+    - 同一怪多行（多个任务都要它）：任一行未完成就算未完成（保守，宁可多打不漏打）。"""
+    import difflib
+    out = {}
+    pairs = [(m, _quest_norm_name(m)) for m in (mob_names or []) if _quest_norm_name(m)]
+
+    def _best_mob(seg):
+        seg = str(seg or "").rstrip(":： \t\u3000").strip()
+        if not seg:
+            return None, 0.0
+        if ":" in seg or "：" in seg:
+            seg = re.split(r"[:：]", seg)[-1].strip()
+        cands = [seg]
+        parts = re.split(r"\s+", seg)
+        if len(parts) > 1:
+            cands.append(parts[-1])
+        for cand in cands:
+            key = _quest_norm_name(cand)
+            if not key:
+                continue
+            best, best_score = None, 0.0
+            for name, nname in pairs:
+                r = difflib.SequenceMatcher(None, key, nname).ratio()
+                if nname and len(key) >= 2 and (nname in key or key in nname):
+                    r = max(r, 0.9)      # 包含关系给 0.9（容忍 OCR 少字）；单字不做包含加成（避免“犬”误配任何带犬的怪）
+                if r > best_score:
+                    best, best_score = name, r
+            if best is not None and best_score >= 0.72:
+                return best, best_score
+        return None, 0.0
+
+    for raw in (lines or []):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        last_end = 0
+        for m in _QUEST_COUNT_RE.finditer(s):
+            seg = s[last_end:m.start()]
+            last_end = m.end()
+            try:
+                done, need = int(m.group(1)), int(m.group(2))
+            except Exception:
+                continue
+            if need <= 0 or done < 0 or done > need * 3:
+                continue
+            vm = None
+            for vm in _QUEST_PROGRESS_VERB_RE.finditer(seg):
+                pass
+            name_seg = seg[vm.end():] if vm is not None else seg
+            best, _score = _best_mob(name_seg)
+            if best is None:
+                continue
+            win = s[m.start():m.end() + 10] + s[max(0, m.start() - 8):m.start()]
+            complete = (done >= need) or (("完成" in win) and ("未完成" not in win))
+            rec = out.get(best)
+            if rec is None:
+                out[best] = {"done": done, "need": need, "complete": bool(complete), "raw": [s]}
+            else:
+                rec["complete"] = bool(rec["complete"] and complete)
+                if not complete:
+                    rec["done"], rec["need"] = done, need
+                rec["raw"].append(s)
+    return out
+
+
+def _ocr_full_lines(im, min_score=0.45):
+    """RapidOCR 读整张截图（不裁剪）→ 按行合并的文字列表（从上到下）；引擎不可用/失败返回 None。"""
+    eng = _clog_engine()
+    if eng is None:
+        return None
+    try:
+        import numpy as np
+        arr = np.ascontiguousarray(np.asarray(im.convert("RGB"))[:, :, ::-1])
+        res, _ = eng(arr)
+        if not res:
+            return []
+        items = []
+        for it in res:
+            try:
+                bb, txt, sc = it[0], str(it[1] or "").strip(), float(it[2])
+            except Exception:
+                continue
+            if not txt or sc < min_score:
+                continue
+            try:
+                xs = [float(p[0]) for p in bb]
+                ys = [float(p[1]) for p in bb]
+            except Exception:
+                continue
+            items.append((min(xs), (min(ys) + max(ys)) / 2.0, max(ys) - min(ys), txt))
+        if not items:
+            return []
+        items.sort(key=lambda d: (d[1], d[0]))
+        hs = sorted(d[2] for d in items)
+        tol = max(6.0, 0.55 * hs[len(hs) // 2])
+        rows = []
+        for x, yc, hh, txt in items:
+            for r in rows:
+                if abs(yc - r[0]) <= tol:
+                    r[1].append((x, txt))
+                    break
+            else:
+                rows.append([yc, [(x, txt)]])
+        rows.sort(key=lambda r: r[0])
+        return [" ".join(t for _, t in sorted(r[1])) for r in rows]
+    except Exception:
+        return None
+
+
+def quest_log_open(lines):
+    """OCR 行里是否看到任务日志窗口（标题“任务日志”/“追踪任务”/“任务：17/20”）"""
+    t = " ".join(str(x) for x in (lines or []))
+    return ("任务日志" in t) or ("追踪任务" in t) or ("任务：" in t) or ("任务:" in t)
+
+
+def _tap_quest_log(ch, lp):
+    try:
+        if fast_ready(lp, wait=2):
+            return fast_tap(K_QUEST)
+        r = ch.key(K_QUEST)
+        return bool(r.get("ok"))
+    except Exception:
+        return False
+
+
+def read_quest_progress(ch, lp, mob_names):
+    """按任务日志键打开任务日志 → 截图全屏 OCR → 解析每个目标怪的进度 → 再按一次关闭。
+    返回 {怪名: {...}}（只含读到的目标怪；读不到/OCR 不可用返回 None）。
+    先检测任务日志是否本来就开着：按一下后画面里没有任务日志（说明原本开着被关掉了）→ 再按一次打开重读。"""
+    if (not QUEST_PROGRESS_ENABLED) or (not mob_names) or _clog_engine() is None:
+        return None
+    if not ensure_fg(5, lp):
+        return None
+    for attempt in range(2):
+        if being_hurt(2.5):
+            return None
+        if not _tap_quest_log(ch, lp):
+            log("  ? 任务进度：按任务日志键（%s）失败 → 跳过" % K_QUEST, lp)
+            return None
+        time.sleep(0.85)
+        lines = _ocr_full_lines(mn.grab())
+        opened = quest_log_open(lines) if lines is not None else False
+        if being_hurt(2.5):
+            # 读进度期间正在挨打/进入战斗 → 立刻关掉任务日志回去反击
+            _tap_quest_log(ch, lp)
+            time.sleep(0.3)
+            return None
+        if lines is None:
+            _tap_quest_log(ch, lp)
+            time.sleep(0.3)
+            return None
+        if not opened:
+            # 按了 L 后画面里没有任务日志 → 本来任务日志就是开着的，被这一下关掉了 → 再按一次 L 重新打开
+            continue
+        prog = parse_quest_progress(lines, mob_names)
+        _tap_quest_log(ch, lp)          # 关闭任务日志
+        time.sleep(0.4)
+        return prog or None
+    # 两次都没看到任务日志：最后一下 L 把窗口打开了（第一次是关闭）→ 关掉
+    _tap_quest_log(ch, lp)
+    time.sleep(0.35)
+    return None
+
+
+def active_area_dist(cur_pos, clusters):
+    """当前位置到最近“未完成怪刷新区域”的距离（格）；cur_pos/clusters 缺失返回 None"""
+    if cur_pos is None or not clusters:
+        return None
+    return min(math.hypot(c[0] - cur_pos[0], c[1] - cur_pos[1]) for c in clusters)
+
+
+def in_active_area(cur_pos, clusters):
+    """当前是否在需要打的任务怪（未完成目标怪）刷新区域附近；未知（没坐标/没区域）返回 None"""
+    d = active_area_dist(cur_pos, clusters)
+    if d is None:
+        return None
+    return d <= QUEST_AREA_NEAR_RADIUS
+
+
 # ---------------- 配置 ----------------
 
 def resolve_targets(quest_specs, mob_specs, lp):
@@ -2670,7 +2873,9 @@ def resolve_targets(quest_specs, mob_specs, lp):
     main_map = cnt.most_common(1)[0][0] if cnt else None
     spawn_points = []
     for m in target_mobs:
-        spawn_points += [(x, y) for (x, y, mp) in m["coords"] if mp == main_map]
+        mp_pts = [(x, y) for (x, y, mp) in m["coords"] if mp == main_map]
+        m["map_points"] = mp_pts          # 该怪在当前地图的刷新点（任务进度刷新时按未完成怪重算区域用）
+        spawn_points += mp_pts
     if main_map is not None and cnt:
         log("刷新点所在地图 id=%s（%d 个坐标）" % (main_map, len(spawn_points)), lp)
     return target_mobs, spawn_points, resolved_quests
@@ -2689,7 +2894,7 @@ def main():
     ap.add_argument("--travel-walk-ms", type=int, default=None, help="前往刷新点时每轮按住 W 的毫秒数，默认 8000")
     ap.add_argument("--travel-iters", type=int, default=10, help="前往一个刷新点最多走几轮")
     ap.add_argument("--stop-ms", type=int, default=0, help="调试：最多跑多少毫秒后退出（0=不限）")
-    ap.add_argument("--no-verify", action="store_true", help="不做聊天框 OCR 拾取确认")
+    ap.add_argument("--no-verify", action="store_true", help="兼容旧参数（拾取已改为快速直发右键，不再读聊天框确认）")
     ap.add_argument("--no-name-check", action="store_true", help="不做目标名 OCR 校验（默认配置了任务/目标怪就会校验，只打任务怪）")
     ap.add_argument("--no-heal", action="store_true", help="不回血（默认 HP<90%% 时启动/战斗结束/逃跑后/脱战都会变人形按 1 回血）")
     ap.add_argument("--heal-hp", type=float, default=None, help="脱战后回血目标血量比例，默认 0.90")
@@ -2786,12 +2991,66 @@ def main():
     empty_scans = 0
     cur_pos = None
     visited = {}
-    target_names = [m.get("name") for m in target_mobs if m.get("name")]
+    all_target_names = [m.get("name") for m in target_mobs if m.get("name")]
+    target_names = list(all_target_names)
     no_name_check = args.no_name_check or bool(cfg.get("no_name_check", False))
     if no_name_check:
         target_names = []
     if target_names:
         log("名字校验开启：只打 %s（Tab 到别的怪会继续换，不会乱打）" % " / ".join(target_names), lp)
+    # 任务进度状态（任务日志 OCR：哪些目标怪已打完/没打完 → 只打未完成的怪、只去未完成怪的刷新区域；全部完成则结束）
+    quest_prog_on = bool(all_target_names) and (not no_name_check) and QUEST_PROGRESS_ENABLED
+    quest_prog_ts = 0.0          # 上次读任务进度的时间
+    quest_prog_done = set()      # 明确已完成的目标怪名（done>=need 或行里带“完成”）
+    quest_prog_detail = {}       # {怪名: {"done","need","complete","raw"}}
+    quest_prog_dirty = False     # 刚击杀/区域变化 → 尽快刷新任务进度
+    quest_all_done = False       # 全部目标怪都已完成 → 结束自动打怪
+
+    def refresh_quest_progress(why="定时"):
+        """按任务日志键(L)打开任务日志 → 全屏 OCR 读进度 → 算出已完成/未完成的目标怪 → 只保留未完成怪的
+        target_names / spawn_points / clusters（visited 重置）。全部完成时 quest_all_done=True。返回是否发生变化。"""
+        nonlocal target_names, spawn_points, clusters, visited, quest_prog_ts
+        nonlocal quest_prog_done, quest_prog_detail, quest_prog_dirty, quest_all_done
+        if not quest_prog_on:
+            return False
+        quest_prog_ts = time.time()
+        quest_prog_dirty = False
+        prog = read_quest_progress(ch, lp, all_target_names)
+        if not prog:
+            log("  ? 任务进度：这次没读到任务日志里的进度（按原目标怪继续打）", lp)
+            return False
+        old_done = set(quest_prog_done)
+        old_names = list(target_names)
+        quest_prog_detail = prog
+        quest_prog_done = {n for n, v in prog.items() if v.get("complete")} & set(all_target_names)
+        new_names = [n for n in all_target_names if n not in quest_prog_done]
+        target_names = new_names
+        active_mobs = [m for m in target_mobs if m.get("name") not in quest_prog_done]
+        new_spawn = []
+        for m in active_mobs:
+            new_spawn += m.get("map_points") or []
+        spawn_points = new_spawn
+        new_clusters = cluster_points(spawn_points, 9.0) if spawn_points else []
+        new_clusters = [c for c in new_clusters if c[2] >= 5] or new_clusters[:12]
+        changed = (quest_prog_done != old_done) or (target_names != old_names) or (new_clusters != clusters)
+        clusters = new_clusters
+        if changed:
+            visited = {}
+
+        def _d(n):
+            v = prog.get(n) or {}
+            if "need" in v:
+                return "%s %d/%d%s" % (n, v["done"], v["need"], "（完成）" if v.get("complete") else "")
+            return n
+        done_txt = "、".join(_d(n) for n in all_target_names if n in quest_prog_done) or "无"
+        todo_txt = "、".join(_d(n) for n in target_names) or "无"
+        if not target_names:
+            quest_all_done = True
+            log("  ✓ 任务进度（%s）：目标怪全部打完（已完成 %s）→ 当前不需要再打任务怪，结束自动打怪" % (why, done_txt), lp)
+        else:
+            log("  ✓ 任务进度（%s）：已完成 %s；还要打 %s → 只打未完成的怪，只去未完成怪的刷新区域（%d 个刷新点 / %d 个区域）" % (
+                why, done_txt, todo_txt, len(spawn_points), len(clusters)), lp)
+        return changed
     verified = None        # 当前目标是否已确认：None=未确认，True=已确认（或无需校验）
     verified_name = ""
     engaged = False        # 是否已进入战斗（打中过目标 / 自身掉过血）
@@ -2852,6 +3111,8 @@ def main():
     _stale_ev = clog_drain()
     if _stale_ev:
         log("  （忽略启动前积累的 %d 条旧战斗记录，避免把上一场战斗当成刚开始打架）" % len(_stale_ev), lp)
+    if quest_prog_on:
+        refresh_quest_progress("启动时")
 
     while time.time() - t0 < max_seconds:
         paused_dur = pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
@@ -2860,6 +3121,9 @@ def main():
             # 暂停期间用户可能接管游戏切到别的聊天 tab → 恢复后自动切回“战斗记录”
             select_combat_log_tab(ch, lp, why="暂停恢复后")
         if time.time() - t0 >= max_seconds:
+            break
+        if quest_all_done:
+            log("任务目标怪全部完成 → 结束自动打怪（不在需要打的任务怪区域）", lp)
             break
         if args.stop_ms and (time.time() - t0) * 1000 > args.stop_ms:
             log("调试时长到，退出", lp)
@@ -3253,6 +3517,18 @@ def main():
                     HEAL_INTERRUPT_TS = 0.0
                 next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
             continue
+
+        # 任务进度刷新（任务日志 OCR，脱战空档低频做）：刚击杀后（距上次≥kill_cooldown）优先，否则每 refresh_sec；
+        # 读完后只打未完成的怪、只去未完成怪的刷新区域；全部完成 → 下一轮开头结束
+        if quest_prog_on and out_of_combat and (not need_loot) and (not being_hurt(2.5)) and (not quest_all_done):
+            _due_dirty = quest_prog_dirty and ((now - quest_prog_ts) >= QUEST_PROGRESS_DIRTY_MIN_SEC)
+            _due_period = (quest_prog_ts <= 0.0) or ((now - quest_prog_ts) >= QUEST_PROGRESS_REFRESH_SEC)
+            if _due_dirty or _due_period:
+                _changed = refresh_quest_progress("击杀后" if quest_prog_dirty else "定时")
+                if quest_all_done:
+                    continue            # 下一轮开头 break
+                if _changed:
+                    continue
 
 
         # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；
@@ -3753,6 +4029,7 @@ def main():
             if target_selected(mn.grab(), lp, force=True):  # 本地像素确认目标框还有怪（模型缓存偶尔误报空目标框/误判死亡）
                 continue
             kills += 1
+            quest_prog_dirty = True      # 刚击杀 → 脱战空档重读任务进度（哪些怪已打完/还要打）
             last_death_ts = time.time()
             log("  目标死亡（本轮共按技能 x%d，累计击杀 %d）" % (presses, kills), lp)
             was_fighting = False
@@ -3785,18 +4062,7 @@ def main():
                 # 还在掉血/战斗中（可能被其他怪打）→ 先不捡；等不再挨打再脱战拾取
                 time.sleep(0.15)
                 continue
-            if no_verify:
-                pts = loot_points(loot_anchor)
-                for x, y in pts:
-                    if not ensure_fg(30, lp):
-                        log("    游戏窗口长时间不在前台 → 中止本次拾取", lp)
-                        break
-                    dx, dy = desk(x, y)
-                    right_click(ch, dx, dy)
-                    time.sleep(0.55)
-                mn.grab().save(os.path.join(HERE, "shots", "farm_loot_last.png"))
-            else:
-                loot_corpse(ch, lp, loot_anchor)
+            loot_corpse(ch, lp, loot_anchor)
             need_loot = False
             presses = 0
             last_bar = None
@@ -3838,6 +4104,30 @@ def main():
                 if combat_lock:
                     log("  ! 战斗中没选到目标 → 不逃跑/不换目标/不转向，继续等当前目标/反击", lp)
                 else:
+                    if quest_prog_done and clusters:
+                        # 任务进度：Tab 到的都是已完成/不需要的怪 → 看当前是否站在未完成怪刷新区域；不在就直接过去
+                        if cur_pos is None:
+                            pos = read_position(ch, lp)
+                            if pos:
+                                cur_pos = pos
+                                log("当前地图坐标 ≈ (%d, %d)" % pos, lp)
+                        if cur_pos is not None and in_active_area(cur_pos, clusters) is False:
+                            _d = active_area_dist(cur_pos, clusters)
+                            idx, cx, cy, cnt = pick_cluster(clusters, cur_pos, visited)
+                            log("  ! 当前不在还要打的任务怪刷新区域（离最近未完成区域 %.1f 格 > %.0f 格）→ 直接前往区域 #%d (%.1f, %.1f)" % (
+                                _d, QUEST_AREA_NEAR_RADIUS, idx + 1, cx, cy), lp)
+                            res = travel_to(ch, cx, cy, lp, max_iters=args.travel_iters, walk_ms=travel_walk_ms)
+                            visited[idx] = time.time()
+                            if res == "arrived":
+                                log("  已到达刷新区域 (%.1f, %.1f)，开始找怪" % (cx, cy), lp)
+                                cur_pos = (cx, cy)
+                            elif res == "combat":
+                                log("  路上遇到怪 → 先打", lp)
+                                cur_pos = None
+                            else:
+                                log("  本次前往结束（%s）" % res, lp)
+                                cur_pos = None
+                            continue
                     log("  没选到任务怪 → 右转走开一段再找", lp)
                     leave_area(ch, lp)
             continue
@@ -3848,15 +4138,31 @@ def main():
             empty_scans = 0
             continue
 
-        # 5) 整圈没怪 → 去别处找
+        # 5) 整圈没怪 → 去别处找（按最新任务进度：只去“未完成目标怪”的刷新区域）
+        if quest_prog_on and (not quest_all_done) and                 ((quest_prog_dirty and (now - quest_prog_ts) >= QUEST_PROGRESS_DIRTY_MIN_SEC)
+                 or (now - quest_prog_ts) >= QUEST_PROGRESS_REFRESH_SEC):
+            refresh_quest_progress("换区域前")
+            if quest_all_done:
+                continue
         if clusters:
-            if cur_pos is None:
+            if cur_pos is None or quest_prog_done:
+                # 任务进度过滤启用时每次换区域前都读一次真实坐标（cur_pos 可能是到达旧区域的坐标，早就不准了）
                 pos = read_position(ch, lp)
                 if pos:
                     cur_pos = pos
                     log("当前地图坐标 ≈ (%d, %d)" % pos, lp)
+            if quest_prog_done and cur_pos is not None:
+                _d = active_area_dist(cur_pos, clusters)
+                if _d is not None and _d > QUEST_AREA_NEAR_RADIUS:
+                    log("  ! 当前坐标 ≈ (%s) 不在还要打的任务怪刷新区域（离最近未完成区域 %.1f 格 > %.0f 格）→ 直接前往未完成怪区域" % (
+                        str(cur_pos), _d, QUEST_AREA_NEAR_RADIUS), lp)
+                elif _d is not None:
+                    log("  · 当前坐标 ≈ (%s) 就在还要打的任务怪刷新区域附近（最近未完成区域 %.1f 格）" % (
+                        str(cur_pos), _d), lp)
             idx, cx, cy, cnt = pick_cluster(clusters, cur_pos, visited)
-            log("整圈没怪 → 前往刷新区域 #%d (%.1f, %.1f)（附近 %d 个刷新点）" % (idx + 1, cx, cy, cnt), lp)
+            log("整圈没怪 → 前往刷新区域 #%d (%.1f, %.1f)（附近 %d 个刷新点%s）" % (
+                idx + 1, cx, cy, cnt,
+                ("，未完成怪：%s" % " / ".join(target_names)) if (quest_prog_on and target_names) else ""), lp)
             res = travel_to(ch, cx, cy, lp, max_iters=args.travel_iters, walk_ms=travel_walk_ms)
             visited[idx] = time.time()
             if res == "arrived":
@@ -3891,7 +4197,10 @@ def main():
         fast_release_all(lp)
     except Exception:
         pass
-    log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
+    if quest_all_done:
+        log("自动打怪结束：任务目标怪已全部完成（用时 %.0fs，击杀 %d 次）" % (time.time() - t0, kills), lp)
+    else:
+        log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
     print("LOG:", lp)
 
 

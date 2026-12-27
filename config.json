@@ -25,6 +25,14 @@
     "combat_log_tab_y": 752
   },
 
+  "quest": {
+    "_comment": "任务进度：启动/击杀后/换区域前按任务日志键(L)打开任务日志截图 OCR，找出“已杀死X：n/n(完成)”这类进度行，判断哪些任务目标怪已打完、哪些没打完；之后只打未完成的怪、只去未完成怪的刷新区域；全部完成则结束自动打怪。progress_enabled=false 可关闭；换区域判断 radius=当前坐标到最近未完成怪刷新区域的距离阈值（格）",
+    "progress_enabled": true,
+    "progress_refresh_sec": 60,
+    "progress_kill_cooldown_sec": 20,
+    "area_near_radius": 10.0
+  },
+
   "combat": {
     "_comment": "猎豹输出循环：按 4(爪击)×4 → 2(凶猛撕咬)×1 循环，不再按 1；起手按 c(精灵火)，之后每 faerie_interval_sec(40s) 补一次。技能连按间隔 = attack_gcd_ms + gcd_margin_ms；猎豹技能 GCD 1000ms、精灵火/人形法术 GCD 1500ms；key_hold_ms=每次按下保持时长（旧客户端按帧采样，太短会丢键）；form_gcd_ms=变猎豹触发的公共冷却（1.5s）",
     "attack_gcd_ms": 1000,
@@ -55,6 +63,7 @@
     "target_nearest": "",
     "target_self": "",
     "map": "",
+    "quest_log": "",
     "attack": "",
     "combo_claw": "",
     "combo_bite": "",

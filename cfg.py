@@ -44,6 +44,12 @@ DEFAULTS = {
         "combat_log_tab_x": 122,          # “战斗记录”tab 中心的客户区坐标（按 1243x1025 校准，换 UI 布局/分辨率时改）
         "combat_log_tab_y": 752,
     },
+    "quest": {
+        "progress_enabled": True,       # 读任务日志 OCR 任务进度：完成后只打/只去未完成的目标怪刷新区域
+        "progress_refresh_sec": 60,     # 定时刷新任务进度的间隔（秒）
+        "progress_kill_cooldown_sec": 20,  # 击杀后等这么久再读任务进度（避免每杀一只都读）
+        "area_near_radius": 10.0,       # 当前坐标到最近未完成怪刷新区域的距离（格）≤ 它算“在该区域”
+    },
     "combat": {
         # 攻击连按间隔 = attack_gcd_ms + gcd_margin_ms（余量建议 50~100ms，避免按在公共冷却里按空）
         "attack_gcd_ms": 1000,      # 猎豹形态技能 GCD（人形/法系技能为 1500）
@@ -73,6 +79,7 @@ DEFAULTS = {
         "target_nearest": "",
         "target_self": "",
         "map": "",
+        "quest_log": "",
         "attack": "",
         "combo_claw": "",           # 猎豹循环：4 爪击（攒连击点）
         "combo_bite": "",           # 猎豹循环：2 凶猛撕咬（消耗连击点）
@@ -121,6 +128,7 @@ ROLE_ACTIONS = {
     "target_nearest": ("TARGETNEARESTENEMY", "tab"),
     "target_self": ("TARGETSELF", "f1"),
     "map": ("TOGGLEWORLDMAP", "m"),
+    "quest_log": ("TOGGLEQUESTLOG", "l"),   # 任务日志（读任务进度：哪些怪已打完/没打完）
     "attack": ("ACTIONBUTTON1", "1"),
     # 猎豹形态输出循环（用户要求不按 1 宏，直接按技能键）：4 爪击 ×4 → 2 凶猛撕咬 ×1 循环
     "combo_claw": ("ACTIONBUTTON4", "4"),
