@@ -254,25 +254,35 @@ def map_open(im):
 
 
 def menu_open(im):
-    """游戏主菜单是否弹出：中央一列深红色按钮条（≥3 条横条）"""
+    """游戏主菜单是否弹出：屏幕中央一列竖直排列的深红色按钮条（实际 7 条：捐赠奖励/选项/
+    按键设置/宏命令设置/返回角色选择/退出游戏/返回游戏）。
+    按钮是纯深红（g、b ≈ 0，r 约 70~110），而红褐色地形 g≈40、b≈24，必须卡低 g/b，
+    否则地形/背包/弹窗里的杂色会被误判成主菜单，Esc 流程还会误报“按了 3 次 Esc 还开着”。"""
     px = im.convert("RGB").load()
     W, H = im.size
-    rows = []
+    bands = []
+    cur = None
     for y in range(430, min(660, H)):
-        n = 0
+        cnt = 0
+        xmin, xmax = W, -1
         for x in range(540, min(680, W)):
             r, g, b = px[x, y]
-            if r > 50 and g < 45 and b < 45 and r - g > 30:
-                n += 1
-        if n >= 85:
-            rows.append(y)
-    bands = 0
-    prev = -9
-    for y in rows:
-        if y - prev > 4:
-            bands += 1
-        prev = y
-    return bands >= 3
+            if r > 50 and g <= 30 and b <= 30 and (r - g) >= 40:
+                cnt += 1
+                if x < xmin:
+                    xmin = x
+                if x > xmax:
+                    xmax = x
+        # 每个按钮行要有足够宽的连续深红条，避免零散红点/文字/火焰特效凑数
+        if cnt >= 55 and (xmax - xmin) >= 90:
+            if cur is None or y - cur[1] > 4:
+                cur = [y, y]
+                bands.append(cur)
+            else:
+                cur[1] = y
+    # 真实按钮条高度约 12~16px；至少 4 条竖直排列的按钮才算主菜单（弹窗/背包/地形不满足）
+    solid = [b for b in bands if 7 <= (b[1] - b[0] + 1) <= 34]
+    return len(solid) >= 4
 
 
 def close_menu(ch, lp=None, why=""):
@@ -1615,6 +1625,7 @@ def main():
 
         # 0) 有存活目标但还没确认过 → 平时校验名字（非任务怪 Esc）；
         #    战斗中（被攻击/已经打起来）不校验名字、不管是不是任务怪，直接反击
+        fresh_pull = False          # 本轮刚按 C 拉怪（紧接着直接攻击，不再等截图/模型反馈）
         if alive and verified is None:
             nm = ""
             forced = in_fight_now
@@ -1671,7 +1682,7 @@ def main():
                 last_bar = (bar[0], bar[1])
             # 目标偏向屏幕一侧（在角色侧面/身后）→ 先转身正对再拉怪，否则打不出伤害
             # 已经进入战斗（正在被怪打）时不再左右转：留给战斗流程“边打边按 S 后退”
-            bars0 = nv.find_enemy_bars(mn.grab())
+            bars0 = bars       # 直接用本轮截图里的姓名板，不再额外截图等待
             nb = (nearest_bar(bars0, last_bar, maxd=300) if last_bar else None) or (bars0[0] if bars0 else None)
             if nb is not None and abs(nb[0] - CENTER[0]) > DEADZONE_X:
                 if forced:
@@ -1681,16 +1692,30 @@ def main():
                     if nb2 is not None:
                         last_bar = (nb2[0], nb2[1])
                         log("  ✓ 已转身正对目标（名字板 x %d → %d，屏幕中间）" % (nb[0], nb2[0]), lp)
-            log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%%s）→ 按 C 拉怪" % (
+            # 拉怪 → 变身 → 按 1 攻击 放在一起连续执行：
+            # 1) 用已有截图判断形态，需要变猫就先按形态键，不再等截图确认；
+            # 2) 按 C 拉怪成功后不再 continue 回主循环等截图/模型反馈，直接落到下面的攻击批次按 1。
+            f_now = form_of(im)
+            if f_now in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
+                last_form_try = time.time()
+                ensure_fg(10, lp)
+                kr = ch.hotkey(FORM_KEYS["cat"])
+                if kr.get("ok"):
+                    log("  变猎豹形态（%s）→ 直接拉怪攻击" % "+".join(FORM_KEYS["cat"]), lp)
+                else:
+                    fail_note(ch, kr, lp, "拉怪前变猎豹")
+            log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%%s）→ 按 C 拉怪并直接按 1 攻击" % (
                 (" " + nm) if nm else "（未校验名字）", t_hp_min * 100,
                 "，非任务怪但被攻击先反击" if forced else ""), lp)
             r = ch.key(K_PULL)
             if not r.get("ok"):
-                log("  按 C 失败: %s" % str(r)[:80], lp)
-                ch.state = None
-                ch.refresh()
-            time.sleep(0.5)
-            continue
+                log("  按 C 拉怪失败: %s" % str(r)[:80], lp)
+                fail_note(ch, r, lp, "按 C 拉怪")
+                continue
+            fresh_pull = True
+            was_fighting = True
+            engaged = True          # 视为已进入战斗：本批直接按 1，不再等反馈
+            # 不 continue：落入下面 alive 分支，同一轮立即执行攻击批次
 
         # 1) 已确认且活着的目标 → 按 1 攻击；
         #    还没进战斗时：怪在侧面/身后 → 转身正对；够不到 → 靠近；
@@ -1700,8 +1725,9 @@ def main():
         if alive:
             was_fighting = True
             # 脱战回血/被怪打断后可能还是人形或熊：先变回猎豹再打
+            # （fresh_pull 本轮已经在拉怪前按过形态键，不再重复按，避免截图滞后把人形→猫又切回人形）
             f = form_of(im)
-            if f in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
+            if (not fresh_pull) and f in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
                 last_form_try = time.time()
                 f2 = ensure_form(ch, lp, "cat")
                 if f2 == "cat":
@@ -1709,7 +1735,7 @@ def main():
                 log("  ! 变回猎豹失败（形态=%s，可能没法力）→ 先用当前形态打" % f2, lp)
             tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
             in_fight = in_combat or engaged or hit_ok
-            if tbar is not None:
+            if (not fresh_pull) and tbar is not None:
                 last_bar = (tbar[0], tbar[1])
                 if not in_fight and abs(tbar[0] - CENTER[0]) > DEADZONE_X and (face_streak < 2 or (no_dmg_batches > 0 and face_streak < 6)):
                     # 未进战斗时：怪在角色侧面/身后，名字板偏离屏幕中心 → 转身正对（否则拉怪/近身后打不出伤害）
@@ -1728,7 +1754,7 @@ def main():
                     continue
             # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
             # 每隔一轮用左键拖拽调整镜头视角（视野被树木/建筑/地形遮挡时换角度）
-            backpedal = in_fight and (not hit_ok)
+            backpedal = in_fight and (not hit_ok) and (not fresh_pull)   # 刚拉怪这一批先直接按 1，不耽误第一下攻击
             if backpedal:
                 r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
                 if not r.get("ok"):
