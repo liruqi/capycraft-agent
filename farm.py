@@ -10,14 +10,20 @@
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
        战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
        红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错），所以统一 OCR 解析文字内容：
-       只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标
+       只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标（已进入战斗/刚进战斗 3s 内例外：不自动往前走）
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 还没击中过目标且后退未满 3 步 → 同时按当前循环技能（4 或 2）+ 按 S 后退（最多 3 步）；
        ③ 击中过目标立即停退原地打；战斗中每 40s 补一次精灵火（c）
+     - 发现自己掉血（界面后台线程看到 HP 下降 / OCR 看到“受到伤害”）→ 不等本轮模型结果、不等死亡确认/拾取：
+       立刻进入快速反击：Tab 选最近的怪（直发，1.2s 重试）→ 44442 循环 + 同时按 S 后退（最多 3 步，不先补精灵火）；
+       拾取/死亡确认等同步流程看到正在掉血立即中断
      - 还没进战斗时：拉怪/开打前必须先变猎豹（人形按 1 是治疗法术，伤害只剩普通攻击）；变不了猫（法力不足）
        就等回蓝；名字板偏离中心 → 转身正对；战斗记录报“离得太远/超出范围”→ 立刻按住 W 主动走向目标
        （黄名怪不还手、远处任务怪不会自己过来，只有真在挨打才按 S 后退）；战斗中/起手 c 拉怪后 12s 内不主动往前走
-       （近战怪会自己跑过来；只有持续掉血 + 目标名字板很窄 + 一直打不中 → 疑似远程怪才小步靠近）；没伤害 → reengage（转身/转圈找）
+       （近战怪会自己跑过来）；进入战斗后 COMBAT_NO_FORWARD_SEC(3s) 内也绝不往前走；距离用“选中目标后动作条
+       2/4/5/8 按键数字颜色”判断（2/4/5 红=不在近战距离，8 红=精灵火 30 码也够不着/怪离很远；白=在距离内；
+       读不到再退回名字板宽度估算）；战斗中够不着又离得远且 HP 低 → 先变人形给自己回血（战斗回血不因挨打断，回完变回猎豹继续打）；
+       只有持续掉血 + 目标名字板很窄 + 一直打不中 → 疑似远程怪才小步靠近；没伤害 → reengage（转身/转圈找，等待期内不往前）
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
   6) 回血：必须已脱战（主要看是否还在持续掉血：最近 2s 没掉血；启动后观察 2s）且 HP < 90% →
@@ -106,6 +112,18 @@ UI_PROMPT = ('图中左边是玩家自己的框（框上方黄色名字是玩家
 UI_CACHE_SEC = 1.0                 # 非 farm 主循环（如测试/其他脚本）同步读取时的缓存秒数
 UI_TIMEOUT = 30
 _UI_LAST = {"ts": 0.0, "hp": None, "target_hp": None, "target": None, "ok": False, "ok_ts": 0.0}
+_HURT_WALL_TS = 0.0                # 最近一次“看到自己掉血/战斗记录出现受到伤害”的时间（后台线程也会更新；拾取等阻塞流程据此立刻中断）
+
+
+def note_hurt_wall(ts=None):
+    global _HURT_WALL_TS
+    _HURT_WALL_TS = time.time() if ts is None else float(ts)
+
+
+def being_hurt(sec=2.5):
+    """最近 sec 秒内是否在掉血/挨打（UI 后台线程看到 HP 下降、OCR 线程识别到受到伤害文字、主循环都会刷新）
+    → 拾取/死亡确认/选目标等阻塞流程据此立刻中断，优先 44442 + 后退反击。"""
+    return _HURT_WALL_TS > 0.0 and (time.time() - _HURT_WALL_TS) <= sec
 _UI_LOCK = threading.RLock()       # 串行化对 Ollama 的界面识别请求
 _UI_BG_STARTED = False             # farm 主循环启动后台线程持续刷新界面信息，主循环只读缓存不等模型
 _UI_BG_STOP = False
@@ -137,6 +155,10 @@ RANGED_HURT_MIN_HITS = 2           # 窗口内至少这么多次受到伤害才�
 FAR_PLATE_WIDTH = max(40, min(185, int(cfg.get("combat.far_plate_width", 115))))  # ShaguPlates 名字板宽 55~185px：<= 此值视为目标离得远（近战够不到）
 RANGED_APPROACH_MS = 500           # 确认是远程怪/距离远够不到时每次只向前小步（毫秒），不再长按 W 冲过去
 RANGED_APPROACH_CD = 2.0           # 两次“小步靠近”的最小间隔（中间继续按技能）
+COMBAT_NO_FORWARD_SEC = max(0.0, min(10.0, float(cfg.get("combat.no_forward_sec", 3.0))))  # 刚进入战斗后这段时间内绝不往前走（先等怪自己过来；够不着先变人形回血）
+COMBAT_HEAL_CD = 12.0              # 战斗中“怪离得远够不着 → 变人形给自己回血”的最小间隔（秒）
+COMBAT_HEAL_ROUNDS = 2             # 战斗中回血最多读条几轮（治疗之触读条 ~3.5s/轮）
+COMBAT_RECENT_SEC = 10.0           # 最近这么多秒内挨过打仍按“战斗中”对待（2s/4s 战斗窗口会抖，避免刚挨打又开始往前走）
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
 COMBAT_LOG_REFRESH_SEC = 2.0       # 脱战判定主看“是否还在持续掉血”：最近 2s 内自身掉过血 → 仍在战斗中
 COMBAT_HIT_SEC = 2.0               # 最近 2s 内自己打中过目标 → 仍在战斗中
@@ -361,6 +383,8 @@ def _clog_bg_loop():
                 continue
             events = clog_events_for(prev, lines)
             ts = time.time()
+            if any(k == "hurt" for k, _ln in events):
+                note_hurt_wall(ts)
             with _CLOG_LOCK:
                 _CLOG_LINES = list(lines)
                 for k, ln in events:
@@ -504,6 +528,9 @@ def _ui_fetch_locked(im, lp=None):
             if data and data.get("hp") is not None:
                 prev = _UI_LAST
                 _t_ok = time.time()
+                if (prev.get("ok") and prev.get("hp") is not None and data.get("hp") is not None
+                        and 0.02 < data["hp"] < prev["hp"] - 0.006):
+                    note_hurt_wall(_t_ok)          # 后台线程一看到掉血就记下：主循环就算正卡在拾取/等模型也能马上中断
                 _UI_LAST = {"ts": _t_ok, "ok": True, "ok_ts": _t_ok,
                             "hp": data["hp"], "target_hp": data["target_hp"], "target": data["target"]}
                 if (prev.get("hp") != data["hp"] or prev.get("target") != data["target"]
@@ -866,6 +893,9 @@ def loot_corpse(ch, lp, anchor, tag="loot"):
     pts = loot_points(anchor)
     log("  右键拾取：锚点 %s，尝试 %d 个点位" % (str(anchor), len(pts)), lp)
     for x, y in pts:
+        if being_hurt(2.5):
+            log("  ! 拾取期间正在掉血/挨打 → 立刻中断拾取，马上反击", lp)
+            return False
         if not ensure_fg(30, lp):
             log("    游戏窗口长时间不在前台 → 中止本次拾取", lp)
             break
@@ -879,6 +909,9 @@ def loot_corpse(ch, lp, anchor, tag="loot"):
         time.sleep(0.55)
     im = mn.grab()
     im.save(os.path.join(HERE, "shots", "farm_%s_last.png" % tag))
+    if being_hurt(2.5):
+        log("  ! 拾取期间正在掉血/挨打 → 不等聊天框确认，马上反击", lp)
+        return False
     if chat_loot_confirm(im, lp):
         log("  聊天框确认：拾取成功", lp)
         return True
@@ -1451,9 +1484,9 @@ def hurt_hist_note(hist, ts, min_gap=1.5, keep=15.0):
     return len([t for t in hist if ts - t <= RANGED_HURT_WINDOW])
 
 
-def ranged_mob_evidence(now, hit_ok, hurt_hist, last_hurt_ts, bar):
+def ranged_mob_evidence(now, hit_ok, hurt_hist, last_hurt_ts, bar, far_note=None):
     """是否“疑似远程怪 / 怪离得远够不到”：还没打中过目标 + 持续掉血（最近 8s ≥2 次受击且最近 3s 还在掉）
-    + 视觉上目标名字板很窄（ShaguPlates 名字板离得越远越窄，<= FAR_PLATE_WIDTH 视为在近战距离外）。
+    + 目标确实不在近战距离：far_note 非空（由动作条 2/4/5/8 按键数字颜色判定，读不到再退回名字板宽度估算）。
     只有这种情况才允许战斗中主动往前走；普通近战怪被 c 拉到后会自己跑过来，不需要往前走。
     返回 (ok, 原因说明)。"""
     if hit_ok:
@@ -1461,22 +1494,114 @@ def ranged_mob_evidence(now, hit_ok, hurt_hist, last_hurt_ts, bar):
     hurts = [t for t in hurt_hist if now - t <= RANGED_HURT_WINDOW]
     if last_hurt_ts <= 0.0 or (now - last_hurt_ts) > 3.0 or len(hurts) < RANGED_HURT_MIN_HITS:
         return False, ""
+    if far_note is None:
+        if not mob_far(bar):
+            return False, ""
+        far_s = "目标名字板宽 %dpx(<=%d 视为较远)" % (int(float(bar[2])), FAR_PLATE_WIDTH)
+    elif not far_note:
+        return False, ""
+    else:
+        far_s = far_note
+    return True, "近 %.0fs 受到 %d 次伤害、%s" % (RANGED_HURT_WINDOW, len(hurts), far_s)
+
+
+def far_range_note(im, bar):
+    """目标是否不在近战距离（返回原因说明；在近战距离/读不到返回 ""）。
+    优先用动作条 2/4/5/8 按键数字颜色（红=超出距离；8 红=30 码外怪离很远），读不到再退回名字板宽度估算。"""
+    state, _c = action_range_state(im)
+    if state == "melee":
+        return ""
+    if state == "out_all":
+        return "动作条按键数字 2/4/5/8 全红（连精灵火 30 码也够不着，怪离很远）"
+    if state == "out_melee":
+        return "动作条按键数字 2/4/5 红色、8 白色（不在近战距离，但在 30 码内）"
+    if mob_far(bar):
+        return "名字板宽 %dpx<=%d（动作条数字没读出，按名字板估算离得远）" % (int(float(bar[2])), FAR_PLATE_WIDTH)
+    return ""
+
+
+def mob_far(bar):
+    """目标离得远（ShaguPlates 名字板宽 <= FAR_PLATE_WIDTH，近战够不到）；看不到名字板时返回 False。"""
     if bar is None or len(bar) < 3:
-        return False, ""
-    w = float(bar[2])
-    if w > FAR_PLATE_WIDTH:
-        return False, ""
-    return True, "近 %.0fs 受到 %d 次伤害、目标名字板宽 %dpx(<=%d 视为较远)" % (
-        RANGED_HURT_WINDOW, len(hurts), int(w), FAR_PLATE_WIDTH)
+        return False
+    return float(bar[2]) <= FAR_PLATE_WIDTH
 
 
-def reengage(ch, lp, last_bar_xy):
+# ---- 动作条按键数字颜色 → 目标距离（比名字板宽度可靠；需已选中目标） ----
+# 选中目标后，动作条按钮右上角的按键数字：不在射程 → 红色；在射程/战斗中 → 白(灰)色。
+# 2/4/5 是猎豹近战技能：红 = 怪不在近战距离；8 是精灵火（30 码）：红 = 连远程也够不着，怪离很远。
+# 坐标（1243x1025 客户区实测）：按钮行底边向上约 40px，第 2 个按钮数字中心 x≈200，间隔≈40.55px。
+AB_LABEL_X0 = 200.5               # 第 2 个按钮按键数字中心 x（客户区坐标）
+AB_LABEL_PITCH = 40.55            # 相邻按钮间距
+AB_LABEL_HALF_W = 9               # 数字框半宽
+AB_LABEL_Y_ABOVE_BOTTOM = 47      # 数字框上边距窗口底边
+AB_LABEL_H = 14                   # 数字框高度
+AB_MELEE_SLOTS = (2, 4, 5)        # 近战技能按钮（红 = 不在近战距离）
+AB_RANGED_SLOT = 8                # 精灵火按钮（红 = 30 码也够不着）
+
+
+def action_label_color(im, slot):
+    """动作条第 slot 个按钮右上角按键数字颜色：'red'=超出距离（红字）、'white'=在距离内（白/灰字）、'unknown'=读不到。"""
+    w, h = im.size
+    cx = int(round(AB_LABEL_X0 + (slot - 2) * AB_LABEL_PITCH))
+    x0, x1 = max(0, cx - AB_LABEL_HALF_W), min(w, cx + AB_LABEL_HALF_W)
+    y1 = h - (AB_LABEL_Y_ABOVE_BOTTOM - AB_LABEL_H)
+    y0 = h - AB_LABEL_Y_ABOVE_BOTTOM
+    if x1 <= x0 or y1 <= y0:
+        return "unknown"
+    reg = im.convert("RGB").crop((x0, y0, x1, y1))
+    red = light = 0
+    for r, g, b in reg.getdata():
+        if r >= 145 and r - g >= 55 and r - b >= 40 and g <= 120:
+            red += 1
+        elif min(r, g, b) >= 115 and max(r, g, b) - min(r, g, b) <= 40:
+            light += 1
+    if red >= 6 and red >= light:
+        return "red"
+    if light >= 6:
+        return "white"
+    return "unknown"
+
+
+def action_range_state(im):
+    """用动作条 2/4/5/8 按键数字颜色判断目标距离（需已选中目标才准确；没选中目标时数字都是灰白）：
+      'melee'     2/4/5 白（在近战距离内）
+      'out_melee' 2/4/5 红、8 白（不在近战距离，但在精灵火 30 码内）
+      'out_all'   8 也红（连精灵火 30 码也够不着 → 怪离很远）
+      'unknown'   读不到/颜色矛盾（调用方可退回名字板宽度估算）
+    返回 (state, detail_dict)。"""
+    c = {k: action_label_color(im, k) for k in (2, 4, 5, 8)}
+    whites = sum(1 for k in AB_MELEE_SLOTS if c[k] == "white")
+    reds = sum(1 for k in AB_MELEE_SLOTS if c[k] == "red")
+    if whites >= 2:
+        return "melee", c
+    if reds >= 2:
+        return ("out_all" if c[AB_RANGED_SLOT] == "red" else "out_melee"), c
+    if c[AB_RANGED_SLOT] == "red":
+        return "out_all", c
+    if c[AB_RANGED_SLOT] == "white" and reds == 0 and whites == 0:
+        return "unknown", c
+    return "unknown", c
+
+
+def no_forward_window(now, combat_enter_ts):
+    """刚进入战斗后的 COMBAT_NO_FORWARD_SEC 秒内 → 绝不往前走（先等怪自己跑过来；够不着先变人形回血）。"""
+    return COMBAT_NO_FORWARD_SEC > 0.0 and combat_enter_ts > 0.0 and (now - combat_enter_ts) < COMBAT_NO_FORWARD_SEC
+
+
+def recently_in_combat(now, combat_lock, last_hurt_ts):
+    """在战斗中，或最近 COMBAT_RECENT_SEC 秒内挨过打 → 仍按“战斗中”对待（不往前走/够不着先变人形回血；
+    避免战斗状态 2s/4s 窗口刚过期、下一击还没到的空档里又开始往前走）。"""
+    return bool(combat_lock) or (last_hurt_ts > 0.0 and (now - last_hurt_ts) < COMBAT_RECENT_SEC)
+
+
+def reengage(ch, lp, last_bar_xy, no_walk=False):
     """按 1 没伤害时修正姿态/位置（先排查朝向，绝不一上来就跑）：
       - 名字板在视野里但偏离中心 → 转身正对（怪在角色侧面）
-      - 名字板已在屏幕中间（已正对）→ 够不到 → 按住 W 靠近
+      - 名字板已在屏幕中间（已正对）→ 够不到 → 按住 W 靠近（no_walk=True 时只原地等，不往前走）
       - 视野里看不到名字板 → 目标多半在背后/侧后：先快速转身约 180° 再看，找到就正对；
-        整圈都没有 → 先按 S 后退一点再找，最后按 W 前进找
-    返回 (new_bar_xy, what)，what ∈ face/walk/turn/back/none"""
+        整圈都没有 → 先按 S 后退一点再找，最后按 W 前进找（no_walk=True 时跳过最后的前进）
+    返回 (new_bar_xy, what)，what ∈ face/walk/turn/back/stay/none"""
     bars = nv.find_enemy_bars(mn.grab())
     # 注意：last_bar 可能是上一只怪的旧位置（离当前名字板 >maxd），找不到时要退回“画面里最近的任意名字板”，
     # 否则明明有名字板却当成“视野里没有”去原地转圈
@@ -1485,6 +1610,8 @@ def reengage(ch, lp, last_bar_xy):
         if abs(tb[0] - CENTER[0]) > NO_DMG_DEADZONE:
             nb = face_bar(ch, lp, tb, deadzone=NO_DMG_DEADZONE)
             return ((nb[0], nb[1]) if nb else None), "face"
+        if no_walk:
+            return (tb[0], tb[1]), "stay"      # 刚进战斗/拉怪等待中：已正对但不往前走，原地继续按技能等怪过来
         # 已经正对但够不到（怪太远）→ 向前走靠近；名字板越靠上（纵向离中心越远）通常越远 → 走久一点
         dy = max(0, CENTER[1] - tb[1])
         ms = int(min(2600, max(1100, 1000 + (dy - 100) * 4)))
@@ -1524,6 +1651,9 @@ def reengage(ch, lp, last_bar_xy):
         if abs(nb[0] - CENTER[0]) > NO_DMG_DEADZONE:
             nb = face_bar(ch, lp, nb, deadzone=NO_DMG_DEADZONE) or nb
         return (nb[0], nb[1]), "back"
+    if no_walk:
+        nb = nearest_bar(nv.find_enemy_bars(mn.grab()), None)
+        return ((nb[0], nb[1]) if nb else None), "none"
     r = ch.hold(K_FORWARD, 800)
     if not r.get("ok"):
         fail_note(ch, r, lp, "前进找目标：按 W ")
@@ -1788,6 +1918,68 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
     return hp >= target - 0.03
 
 
+def combat_heal_self(ch, lp, target=HEAL_HP, rounds=COMBAT_HEAL_ROUNDS):
+    """战斗中怪离得远够不着时：不往前走，先变人形 → F1 选自己 → 人形态按 1 给自己回血（最多 rounds 轮）→
+    Esc 清自己 → 变回猎豹。与 heal_self 不同：不会因为“还在挨打/血量下降”就中断（怪在远处打你时正是要回血的时候）。
+    返回是否把血量回到 target 以上。"""
+    pausectl.wait_if_paused(lp, log)
+    ensure_fg(15, lp)
+    if ensure_form(ch, lp, "humanoid") != "humanoid":
+        log("  ! 战斗回血：变人形失败（可能没法力）→ 不变人形，继续用猎豹形态打", lp)
+        ensure_form(ch, lp, "cat")
+        return False
+    if not press_key_fast(ch, lp, K_SELF, "战斗回血选自己（%s）" % K_SELF):
+        log("  ! 战斗回血：选自己（%s）失败 → 仍尝试按 %s 回血" % (K_SELF, K_HUMAN_HEAL), lp)
+    time.sleep(0.3)
+    hp_last = None
+    if _UI_BG_STARTED:
+        v = _UI_LAST.get("hp")
+        hp_last = float(v) if v is not None else None
+    if hp_last is None or hp_last <= 0.02:
+        hp_last = hp_fraction(mn.grab(), lp, force=True)
+    best = hp_last if hp_last and hp_last > 0.02 else 0.0
+    for i in range(max(1, int(rounds))):
+        pausectl.wait_if_paused(lp, log)
+        ensure_fg(10, lp)
+        t_cast = time.time()
+        if not press_key_fast(ch, lp, K_HUMAN_HEAL, "战斗回血按 %s" % K_HUMAN_HEAL):
+            log("  ! 战斗回血：按 %s 失败 → 放弃本轮" % K_HUMAN_HEAL, lp)
+            time.sleep(0.4)
+            continue
+        # 等治疗之触读条（最长 3.5s）+ 生效；不与怪对拼，只等读条结束
+        t_wait = time.time()
+        while time.time() - t_wait < 3.7:
+            time.sleep(0.2)
+        if _UI_BG_STARTED:
+            # 等后台界面线程刷新出“读条结束/生效之后”的新血量（最多 8s；不抢模型锁、不自己同步发模型请求）
+            hp = ui_wait_hp(t_cast + 3.2, timeout=8.0)
+            if hp is None:
+                v = _UI_LAST.get("hp")
+                hp = float(v) if v is not None else None
+        else:
+            hp = hp_fraction(mn.grab(), lp, force=True)
+        if hp is None or hp <= 0.02:
+            log("  战斗回血第 %d 轮：按 %s 后读不到新血量 → 放弃回血" % (i + 1, K_HUMAN_HEAL), lp)
+            break
+        hp = float(hp)
+        log("  战斗回血第 %d 轮：按 %s 后 HP %.0f%%" % (i + 1, K_HUMAN_HEAL, hp * 100), lp)
+        if hp > best:
+            best = hp
+        if hp >= target:
+            break
+        if i > 0 and hp <= best - 0.05:
+            break                              # 血量还在掉（读条被怪打断/打退）→ 别在人类形态硬撑，回猎豹
+    press_escape(ch, lp, "战斗回血后清自己")
+    time.sleep(0.2)
+    f = ensure_form(ch, lp, "cat")
+    if f != "cat":
+        log("  ! 战斗回血后变回猎豹失败（当前形态=%s，可能法力不足）；下轮战斗前会再试" % f, lp)
+    log("  战斗回血结束：HP %.0f%%%s" % (
+        best * 100, ("（已回到 %d%% 以上）→ 变回猎豹继续打" % int(target * 100)) if best >= target - 0.03
+        else ("（未到 %d%%）→ 变回猎豹继续打" % int(target * 100))), lp)
+    return best >= target - 0.03
+
+
 # ---------------- 常驻 buff（德鲁伊：野性印记 6 / 荆棘术 g；预留法师/术士等其他职业） ----------------
 
 def buff_entries():
@@ -1958,6 +2150,9 @@ def acquire_target(ch, lp, target_names=None, max_tabs=6, fast=False):
     fast=True（战斗中被攻击）：不等模型识别/校验名字，Tab 一次选最近目标立刻返回，紧接着变身+按 1 反击。
     返回 (是否找到, 选中的怪名)。找不到时 Esc 清目标。不按 C（由主循环统一拉怪）"""
     if fast:
+        if fast_ready(lp, wait=5) and fast_tap(K_TAB):
+            log("  战斗中 → Tab 选最近目标（直发按键，不等模型校验）", lp)
+            return True, ""
         r = ch.key(K_TAB)
         if not r.get("ok"):
             log("  按 Tab 失败: %s" % str(r)[:80], lp)
@@ -2330,6 +2525,9 @@ def main():
     last_death_ts = 0.0    # 最近一次确认目标死亡的时间（之后若没再掉血，不把刚死那只怪的最后掉血当战斗）
     hurt_hist = []         # 最近受到伤害的时间戳（判断“持续掉血”：只有疑似远程怪才允许战斗中往前走）
     last_ranged_step_ts = 0.0  # 上次“疑似远程怪 → 小步向前靠近”的时间（限频）
+    combat_enter_ts = 0.0      # 最近一次进入战斗（in_fight_now 由 False → True）的时间（刚进战斗 COMBAT_NO_FORWARD_SEC 内绝不往前走）
+    was_in_fight = False
+    last_combat_heal_ts = 0.0  # 上次“战斗中怪离得远 → 变人形给自己回血”的时间（限频）
     if heal_hp > 0:
         log("回血开启：HP < %d%% 时（启动/战斗结束/逃跑后/脱战）→ 变人形、F1 选自己、人形态按 %s 回血，回完变回猎豹" % (
             int(heal_hp * 100), K_HUMAN_HEAL), lp)
@@ -2390,6 +2588,7 @@ def main():
             if kind == "hurt":
                 hurt_hist_note(hurt_hist, now)
                 last_hurt_ts = max(last_hurt_ts, now)
+                note_hurt_wall(now)
                 last_log_ts = max(last_log_ts, now)
                 engaged = True
                 if now - last_hurt_log > 4.0:
@@ -2417,6 +2616,13 @@ def main():
                     last_log_log = now
                     log("  ! 战斗记录：需要面对目标（%s）→ 转身正对" % ln[:36], lp)
 
+        # 后台线程（界面模型看到 HP 下降 / OCR 线程识别到“受到伤害”文字）已经记下挨打时间 → 主循环不等本轮模型结果，
+        # 立刻按战斗处理（马上 44442 循环 + S 后退，别等）。
+        if _HURT_WALL_TS > 0.0 and (now - _HURT_WALL_TS) < 2.5 \
+                and (last_hurt_ts <= 0.0 or (now - last_hurt_ts) > 0.8):
+            last_hurt_ts = now
+            hurt_hist_note(hurt_hist, now)
+
         # 界面信息（血量/目标框）只读后台线程持续刷新的模型缓存 —— 绝不阻塞主循环、不等模型返回。
         # 自身掉血 / 目标掉血（自己打中）都根据缓存的变化更新战斗信号。
         ui = read_ui(im, lp)
@@ -2428,6 +2634,7 @@ def main():
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.006:
                 hurt_hist_note(hurt_hist, now)
                 last_hurt_ts = now
+                note_hurt_wall(now)
                 if now - last_hurt_log > 4.0:
                     log("  ! 自身掉血 %.0f%% → %.0f%%（正在被攻击）" % (prev_hp * 100, hp * 100), lp)
                     last_hurt_log = now
@@ -2467,17 +2674,26 @@ def main():
         # 朝向一律靠按 S 后退调整（已在边按 1 边退）。只选到目标 / 按 C 拉怪 / 怪还在远处走过来时不算战斗，
         # 此时允许转身正对并按住 W 接近目标（否则会一直原地“太远”甚至按 S 越退越远）。
         combat_lock = bool(in_fight_now)
+        if in_fight_now and not was_in_fight:
+            combat_enter_ts = now       # 刚进入战斗：之后 COMBAT_NO_FORWARD_SEC 内绝不往前走
+        was_in_fight = in_fight_now
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
 
         # 游戏报错“你离得太远了/超出范围”（按 1/C 时目标在射程外，黄名怪/远处任务怪不会自己走过来）：
         # 说明朝向没问题、只差距离 → 立刻按住 W 主动走向目标，绝不按 S 后退（越退越远）。
+        # 例外：已进入战斗/刚进战斗 COMBAT_NO_FORWARD_SEC 内 → 绝不自动往前走（够不着先变人形回血，确认远程怪才小步靠近）。
         if alive and last_too_far_ts > 0.0 and (now - last_too_far_ts) < 3.0 \
                 and (now - last_approach_ts) > 0.8 \
                 and (last_our_hit_ts <= 0.0 or (now - last_our_hit_ts) > 3.0):
             last_approach_ts = now
             last_too_far_ts = 0.0          # 处理掉本次报错；还在射程外会再次报错再来走
-            if approach_streak >= 8:
+            if recently_in_combat(now, combat_lock, last_hurt_ts) or no_forward_window(now, combat_enter_ts):
+                # 已在战斗中（或刚进战斗 3s 内）报“离得太远”：不自动往前走 —— 先变人形回血，确认是远程怪够不着才小步靠近
+                log("  ! 战斗记录：离得太远，但已进入战斗（或刚进战斗 %.0fs 内）→ 不自动往前走（够不着先变人形回血，确认远程怪够不着才小步靠近）" % (
+                    COMBAT_NO_FORWARD_SEC), lp)
+                approach_streak = 0
+            elif approach_streak >= 8:
                 approach_streak = 0
                 log("  ! 连续走向目标多次仍报“离得太远”（可能被地形/墙挡住）→ 暂停自动靠近，交给正常靠近/转向", lp)
             else:
@@ -2562,18 +2778,21 @@ def main():
         # 快反只用于“刚确认到真实战斗信号（掉血/伤害文字）且还没击中过目标”的瞬间反打：
         # 已击中过目标（hit_ok）交给正常循环按批输出并核对目标血量；信号超过 2.5s 就退出快反回正常循环
         # （走 reengage/走向目标），不再站在射程外死按 1+S 无限循环。
-        fast_fight = bool(in_fight_now) and (not hit_ok)
+        # 发现自己掉血（hurt_recent）→ 不管之前是否打中过（hit_ok），立刻进入快速反击：44442 循环 + 按 S 后退，不等
+        fast_fight = bool(in_fight_now) and ((not hit_ok) or hurt_recent)
         if fast_fight:
             _sig = max(last_hurt_ts, last_our_hit_ts, last_log_ts)
-            if _sig <= 0.0 or (now - _sig) > 2.5:
+            if _sig <= 0.0 or (now - _sig) > (3.0 if hurt_recent else 2.5):
                 fast_fight = False
         if fast_fight and (not alive) and (not was_fighting) and (not engaged) and (not hit_ok) \
-                and last_hurt_ts <= last_death_ts:
+                and (not hurt_recent) and last_hurt_ts <= last_death_ts:
             # 刚打死目标、当前也没有选中的活目标：刚死那只怪的掉血记录已过期；除非脱战后又被新怪打掉血
             fast_fight = False
-        if fast_fight and (not alive) and was_fighting and (t_hp_min is not None or hit_ok or engaged):
+        if fast_fight and (not alive) and was_fighting and (t_hp_min is not None or hit_ok or engaged) \
+                and (not hurt_recent):
             # 之前确实选到过存活目标、现在目标框缓存读不到存活目标（多为击杀）→ 退出快速循环，
-            # 交给后面死亡/拾取流程同步确认；如果只是刚 Tab/缓存还没更新（t_hp_min 为 None），继续快速攻击
+            # 交给后面死亡/拾取流程同步确认；如果只是刚 Tab/缓存还没更新（t_hp_min 为 None），继续快速攻击。
+            # 正在掉血/挨打（hurt_recent）时不走这里：优先 Tab 选怪反击，不先等模型确认死亡/拾取
             fast_fight = False
         if fast_fight:
             if now - last_fast_log > 15.0:
@@ -2604,8 +2823,9 @@ def main():
                         time.sleep(0.15)
                     else:
                         fail_note(ch, kr, lp, "战斗变猎豹")
-            if (not alive) and now - last_tab_ts > 4.0:
+            if (not alive) and (now - last_tab_ts) > (1.2 if hurt_recent else 4.0):
                 # 目标框缓存里没目标但仍在战斗（正在挨打）→ 快速 Tab 选最近的怪，不等模型校验名字
+                # 正挨打时 Tab 重试间隔缩到 1.2s（之前 4s 才重试，会被黄名怪白打几秒）
                 if fast_ready(lp, wait=5) and fast_tap(K_TAB):
                     ok_tab = True
                 else:
@@ -2637,15 +2857,17 @@ def main():
             if wait_g > 0.01:
                 time.sleep(min(wait_g, 2.0))
             # 起手/每 40s 补精灵火（c）：本轮按 c 占法术 GCD，下轮再按 4/2
-            if faerie_maybe(ch, lp):
+            # 正在掉血/挨打时先不补精灵火（c 占 1.5s 法术 GCD）→ 马上 44442 循环 + 按 S 后退反击
+            if (not hurt_recent) and faerie_maybe(ch, lp):
                 if not hit_ok:
                     last_pull_ts = time.time()   # 刚按 c 拉到/开怪：PULL_HOLD_SEC 内不往前走，原地等怪过来
                 last_attack_ts = time.time()
                 time.sleep(0.05)
                 continue
             atk_key = combo_next_key()
-            do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX and hurt_recent \
-                and (now - last_too_far_ts) > 2.0      # 只有真的在挨打才边打边退；太远/黄名怪不还手时绝不后退
+            # 正在挨打（自己掉血）就边按 4/2 边按 S 后退，最多 COMBAT_BACK_MAX 步（即使已经打中过目标也一样，先退着打）
+            do_back = back_steps < COMBAT_BACK_MAX and hurt_recent \
+                and (now - last_too_far_ts) > 2.0
             presses += 1
             last_attack_ts = time.time()
             # 直接键鼠事件：按当前循环技能（4 爪击×4 → 2 凶猛撕咬×1）+（未命中且未满 3 步时）同时按住 S 后退
@@ -3076,18 +3298,37 @@ def main():
                     continue
                 fix_n += 1
                 tb_now = (nearest_bar(bars2, last_bar, maxd=260) if last_bar else None) or (bars2[0] if bars2 else None)
-                # 起手 c 拉怪后一段时间内不往前走（怪会自己跑过来）；战斗中默认也绝不往前走、不转身，
-                # 只有“疑似远程怪/离得远够不到”（持续掉血 + 名字板很窄 + 一直打不中）才小步向前靠近。
-                pull_hold = fresh_pull or (last_pull_ts > 0.0 and (time.time() - last_pull_ts) < PULL_HOLD_SEC)
-                r_ok, r_why = ranged_mob_evidence(time.time(), hit_ok, hurt_hist, last_hurt_ts, tb_now)
+                now3 = time.time()
+                # 起手 c 拉怪后 PULL_HOLD_SEC 内不往前走（怪会自己跑过来）；进入战斗后 COMBAT_NO_FORWARD_SEC 内也绝不往前走；
+                # 战斗中默认不往前走、不转身：够不着怪（离得远）→ 先变人形给自己回血；只有“疑似远程怪/离得远够不到”
+                # （持续掉血 + 名字板很窄 + 一直打不中）且过了刚进战斗的等待期，才小步向前靠近。
+                pull_hold = fresh_pull or (last_pull_ts > 0.0 and (now3 - last_pull_ts) < PULL_HOLD_SEC)
+                no_fwd_recent = no_forward_window(now3, combat_enter_ts)
+                # 动作条 2/4/5/8 按键数字颜色判定距离（红=超出距离；8 红=精灵火 30 码也够不着，怪离很远）
+                far_why = far_range_note(im2, tb_now)
+                far_mob = bool(far_why)
+                r_ok, r_why = ranged_mob_evidence(now3, hit_ok, hurt_hist, last_hurt_ts, tb_now, far_note=far_why)
                 facing_ok = tb_now is not None and abs(tb_now[0] - CENTER[0]) <= NO_DMG_DEADZONE
+                can_heal = heal_hp > 0 and hp2 > 0.02 and hp2 < heal_hp
+                heal_ready = (now3 - last_combat_heal_ts) >= COMBAT_HEAL_CD
+                combat_recent = recently_in_combat(now3, combat_lock, last_hurt_ts)
                 if hit_ok:
                     # 已击中过目标（目标框HP缓存可能滞后；战斗记录OCR已确认“你击中X造成伤害”）：不再后退、
                     # 不左右转、不往前走、也不用拖镜头调视角 → 原地继续按技能，等目标框HP跟上（4s 没新证据会自动清 hit_ok）
                     fix_n = 0
+                elif r_ok and can_heal and heal_ready:
+                    # 怪离得远够不着、HP 又低 → 先变人形给自己回血（即使在刚进战斗 3s 等待期内也先回血），回完再决定是否往前
+                    last_combat_heal_ts = now3
+                    log("  ! 疑似远程怪/够不到（%s，HP %.0f%%）→ 先变人形给自己回血，回完再决定是否小步靠近（第 %d 次）" % (
+                        r_why, hp2 * 100, fix_n), lp)
+                    combat_heal_self(ch, lp, heal_hp)
+                    continue
+                elif r_ok and no_fwd_recent:
+                    log("  疑似远程怪/够不到（%s）但刚进入战斗 %.0fs 内 → 先不往前走（原地按技能，等怪自己过来；第 %d 次）" % (
+                        r_why, COMBAT_NO_FORWARD_SEC, fix_n), lp)
                 elif r_ok:
-                    if facing_ok and (time.time() - last_ranged_step_ts) >= RANGED_APPROACH_CD:
-                        last_ranged_step_ts = time.time()
+                    if facing_ok and (now3 - last_ranged_step_ts) >= RANGED_APPROACH_CD:
+                        last_ranged_step_ts = now3
                         ok_step = False
                         if fast_ready(lp, wait=5) and fast_hold(K_FORWARD, RANGED_APPROACH_MS):
                             ok_step = True
@@ -3103,43 +3344,70 @@ def main():
                         log("  疑似远程怪/够不到（%s）但名字板不在正前方 → 不往前走（战斗中不转身）" % r_why, lp)
                     else:
                         log("  疑似远程怪/够不到（%s）→ 刚小步靠近过，本轮继续按技能" % r_why, lp)
-                elif combat_lock:
-                    # 已进入战斗（在打/被攻击/已拉怪）：绝不往前走、不转身、不转圈；还没打中过目标 → 继续边按技能边按 S 后退，
-                    # 靠后退调整朝向（怪会追到正面），退满 COMBAT_BACK_MAX 步后原地按技能等判定
-                    log("  按 %s 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈、不往前走：%s（第 %d 次）" % (
+                elif combat_recent:
+                    if far_mob and can_heal and heal_ready:
+                        last_combat_heal_ts = now3
+                        log("  ! 战斗中和怪离得远（%s）且 HP %.0f%% → 不往前走，先变人形给自己回血（第 %d 次）" % (
+                            far_why, hp2 * 100, fix_n), lp)
+                        combat_heal_self(ch, lp, heal_hp)
+                        continue
+                    # 已进入战斗（在打/被攻击/最近 10s 内挨过打/已拉怪）：绝不往前走、不转身、不转圈；还没打中过目标 →
+                    # 继续边按技能边按 S 后退，靠后退调整朝向（怪会追到正面），退满 COMBAT_BACK_MAX 步后原地按技能等判定
+                    log("  按 %s 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈、不往前走%s：%s（第 %d 次）" % (
                         atk_key, t_hp2 * 100, hp2 * 100,
+                        "（怪离得远但 HP 不低/刚回过血）" if far_mob else "",
                         ("继续边按技能边按 S 后退（已退 %d/%d 步）" % (back_steps, COMBAT_BACK_MAX))
                         if back_steps < COMBAT_BACK_MAX else ("后退已满 %d 步，原地继续按技能不转身" % back_steps),
                         fix_n), lp)
                 elif pull_hold:
+                    if can_heal and heal_ready:
+                        last_combat_heal_ts = now3
+                        log("  刚用 %s 拉到怪、怪还离得远，自己 HP %.0f%% → 先变人形给自己回血（回完再等怪/继续打）" % (
+                            K_FAERIE, hp2 * 100), lp)
+                        heal_self(ch, lp, heal_hp)
+                        if HEAL_INTERRUPT_TS > 0 and time.time() - HEAL_INTERRUPT_TS < 30.0:
+                            # 回血被打断 = 怪已经贴上来开打 → 立即进入快速反击
+                            last_hurt_ts = max(last_hurt_ts, HEAL_INTERRUPT_TS)
+                            last_log_ts = max(last_log_ts, HEAL_INTERRUPT_TS)
+                            HEAL_INTERRUPT_TS = 0.0
+                        verified = None
+                        was_fighting = False
+                        fix_n = 0
+                        hit_presses = 0
+                        continue
                     log("  目标没掉血 → 刚用 %s 拉到怪，不往前走（原地继续按技能，等怪自己靠近）（第 %d 次）" % (
                         K_FAERIE, fix_n), lp)
                 else:
-                    # 还没进战斗、也没打中：可能是真的够不到/被挡 → 原逻辑：转身正对 / 转圈找
+                    # 还没进战斗、也没打中：可能是真的够不到/被挡 → 转身正对 / 转圈找（刚进战斗 3s 内不往前走）
                     if tb_now is not None:
                         dx = tb_now[0] - CENTER[0]
                         if abs(dx) > NO_DMG_DEADZONE:
                             log("  目标没掉血 → 名字板偏%s %dpx，判断为朝向不对 → 转身直面目标（第 %d 次修正）" % (
                                 "右" if dx > 0 else "左", abs(dx), fix_n), lp)
+                        elif no_fwd_recent:
+                            log("  目标没掉血 → 名字板已居中、怪离得远，但刚进入战斗 %.0fs 内 → 不往前走（原地继续按技能，第 %d 次修正）" % (
+                                COMBAT_NO_FORWARD_SEC, fix_n), lp)
                         else:
                             log("  目标没掉血 → 名字板已居中、已过拉怪等待（%ds）仍打不到 → 够不到，向前靠近（第 %d 次修正）" % (
                                 int(PULL_HOLD_SEC), fix_n), lp)
                     else:
                         log("  目标没掉血 → 画面里看不到目标名字板（可能背对/侧对目标）→ 转身寻找并正对（第 %d 次修正）" % fix_n, lp)
-                    nb, what = reengage(ch, lp, last_bar)
+                    nb, what = reengage(ch, lp, last_bar, no_walk=no_fwd_recent)
                     if nb:
                         last_bar = nb
                     label = {"face": "朝向不对 → 已转身正对目标",
                              "walk": "已正对但够不到 → 向前靠近",
                              "turn": "视野里没目标名字板 → 转身找到并正对",
                              "back": "跟丢目标 → 后退一点再找",
+                             "stay": "刚进入战斗 %.0fs 内 → 不往前走，原地继续按技能" % COMBAT_NO_FORWARD_SEC,
                              "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
                     log("  按 %s 没伤害（目标HP %d%%）→ %s" % (atk_key, t_hp2 * 100, label), lp)
                 hit_presses = 0
             continue
 
         # 2) 刚打死（上一轮还在打，现在目标框空了）→ 右键拾取
-        if was_fighting:
+        #    正在掉血/挨打时绝不在这里等模型确认死亡/拾取：先反击（fast_fight 已优先处理；这里再兜底一次）
+        if was_fighting and (not being_hurt(2.5)):
             time.sleep(0.18)
             if target_alive(mn.grab(), lp, force=True):     # 战斗数字/动画偶尔挡住目标框，再确认一次
                 continue
@@ -3170,9 +3438,9 @@ def main():
             fight_thp0 = None
 
         if need_loot:
-            if not stable:
-                # 还在掉血（可能被其他怪打）→ 先不捡；等 HP 不再下降（≤2s 没掉血）就脱战，不看血有没有回满
-                time.sleep(0.35)
+            if (not stable) or in_fight_now or being_hurt(2.5):
+                # 还在掉血/战斗中（可能被其他怪打）→ 先不捡；等不再挨打再脱战拾取
+                time.sleep(0.15)
                 continue
             if no_verify:
                 pts = loot_points(loot_anchor)
