@@ -3,19 +3,17 @@
 逻辑（每轮循环）：
   1) 配置了任务/目标怪时先 OCR 目标框名字：不是任务怪 → Esc 清掉继续 Tab 找；
      Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
-  2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（约每 0.6s 一次，≥1次/秒）
-  3) 姿态：
+  2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（间隔 = GCD + 80ms，不按空）
+  3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
+     - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
+       ② 还没击中过目标且后退未满 3 步 → 同时按 1 + 按 S 后退（最多 3 步）；③ 击中过目标立即停退原地打
      - 还没进战斗时：名字板偏离中心 → 转身正对；按 1 没伤害 → reengage（转身/靠近/转圈找）
-     - 战斗中/被怪打之后：不再左右转身；还没打中过目标 → 边按 1 边按 S 后退（怪会追上来落到正面），
-       视野被树木/建筑/地形挡住时按住左键拖动鼠标调整镜头视角；
-       成功击中过目标后 → 停止后退、原地打（避免后退引更多怪）
-     - 连续修正 14 次仍打不到 → Esc 放弃并走开
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
-  6) 回血：启动脚本 / 战斗结束 / 逃跑过程中及脱战后，只要没在战斗且 HP < 90% →
+  6) 回血：必须已确认脱战（无战斗信号、最近 2s 无掉血/命中/战斗记录刷新、启动后观察 2s）且 HP < 90% →
      变身人形（观察玩家头像框资源条：蓝=人形法力，黄=猎豹能量，红=熊怒气；猫/熊再按一次形态键取消）
-     → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效，直到 HP≥90% 或被打断/没效果
-     → Esc 清目标 → 变回猎豹形态（回血优先于寻怪/拾取/buff）
+     → F1 选自己 → 人形态按 1（治疗法术）→ 等读条期间持续监听战斗记录，被攻击立刻中断并变回猎豹反击
+     → Esc 清目标 → 变回猎豹形态（脱战前绝不切人形回血）
   6.5) 常驻 buff：脱战空档（无活目标/不在战斗/不欠拾取）按 config.json 的 buffs.list 到期补
      （德鲁伊：野性印记 6、荆棘术 g：变人形 → F1 选自己 → 按键 → Esc → 变回猎豹；预留法师/术士等其他职业）
   7) 视野里没怪 → 按 D（A/D 是转向键）分步旋转视角找红血条（约一圈）
@@ -38,6 +36,7 @@
 """
 import argparse
 import base64
+import ctypes
 import difflib
 import io
 import json
@@ -45,6 +44,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
 
@@ -88,9 +88,14 @@ UI_PROMPT = ('图中左边是玩家自己的框（框上方黄色名字是玩家
              '只输出JSON：{"hp": 左边玩家框血条里的百分比数字, '
              '"target": 右边目标框的怪物名字（右边为空填null，绝对不要填Vaj）, '
              '"target_hp": 右边目标框血条里的百分比数字（右边为空填null）}。不要解释。')
-UI_CACHE_SEC = 1.0                 # 同一帧的 hp/目标名/目标血量复用一次模型结果，避免重复请求
+UI_CACHE_SEC = 1.0                 # 非 farm 主循环（如测试/其他脚本）同步读取时的缓存秒数
 UI_TIMEOUT = 30
 _UI_LAST = {"ts": 0.0, "hp": None, "target_hp": None, "target": None, "ok": False}
+_UI_LOCK = threading.RLock()       # 串行化对 Ollama 的界面识别请求
+_UI_BG_STARTED = False             # farm 主循环启动后台线程持续刷新界面信息，主循环只读缓存不等模型
+_UI_BG_STOP = False
+_UI_BG_THREAD = None
+_UI_BG_LOG = None
 LEVEL_PROMPT = "只输出图中的数字或符号（可能有+、R等字符），不要解释，不要输出其他内容。"
 PX_PER_DEG_VIEW = 0.068            # （旧）右键拖拽转向系数：已废弃，改用 A/D 按键转向
 DEADZONE_X = 90                    # 名字板离屏幕中心超过这么多像素 → 角色没正对目标，要转身
@@ -99,8 +104,14 @@ MS_PER_PX_TURN = 0.7               # A/D 按键转向：名字板偏离屏幕中
 TURN_MIN_MS = 70                   # 单次按键转向最短 70ms（避免 0 时长）
 TURN_MAX_MS = 900                  # 单次按键转向最长 900ms（约 75°；大角度靠 face_bar 多轮闭环）
 COMBAT_BACK_MS = 550               # 战斗中还没打中目标：边打边按 S 后退的时长（怪会追到角色正面）
+COMBAT_BACK_MAX = 3                # 一场战斗最多后退 3 步（还没打中时才退；击中过目标就停）
 COMBAT_BACK_PRESSES = 2            # 边退边打时每批按 1 的次数（少按几下，让后退更频繁）
 COMBAT_FORM_PRESSES = 3            # 战斗中从人形/熊直接变猎豹反击时，变身键后立即连按 1 的次数（跨过 GCD 保证至少命中一下）
+# GCD 按技能条公共冷却配置：猎豹形态技能 GCD 1.0s；比 GCD 多等 50~100ms 再按下一发，避免按在冷却里按空。
+# 可在 config.json 的 combat.attack_gcd_ms / combat.gcd_margin_ms 调整（人形/法系技能 GCD 为 1500ms）。
+ATTACK_GCD_MS = int(cfg.get("combat.attack_gcd_ms", 1000))
+ATTACK_GCD_MARGIN_MS = max(50, min(100, int(cfg.get("combat.gcd_margin_ms", 80))))
+ATTACK_INTERVAL = ATTACK_GCD_MS + ATTACK_GCD_MARGIN_MS
 VIEW_TWEAK = 12                    # 左键拖拽调整视角的像素幅度（树木/建筑/地形挡住视线时换角度看；拖拽灵敏，幅度要小）
 PULL_GRACE_SEC = 4.0               # 按 C 拉怪后的等待窗口：这段时间内没掉血/没打中也不算战斗，过了就回到“转身/靠近/放弃”
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
@@ -112,6 +123,7 @@ _COMBAT_LOG_LUT = [0] * COMBAT_LOG_BRIGHT + [255] * (256 - COMBAT_LOG_BRIGHT)
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
+HEAL_INTERRUPT_TS = 0.0            # 最近一次“回血期间遭到攻击而中断”的时间（主循环据此立即进入战斗反击）
 FORM_KEYS = {"bear": cfg.hotkey("form_bear"), "cat": cfg.hotkey("form_cat")}   # 形态切换热键（默认 Ctrl+F1 熊 / Ctrl+F3 猎豹；再按一次取消形态 → 人形）
 
 GW = None
@@ -173,18 +185,26 @@ def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
 # ---------------- 画面检测 ----------------
 
 def _ui_pct(v):
-    """模型返回的百分比（"71%" / 71 / "35"）→ 0..1 比例；解析不了或越界返回 None"""
+    """模型返回的百分比（"71%" / 71 / "35" / "999/1000"）→ 0..1 比例；解析不了返回 None。
+    模型偶尔把原始血量当百分比读出来（"999/1000" 或 "999"）：带分母按 a/b 算比例，单个 >100 按满血 100%。"""
     if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         x = float(v)
     else:
-        m = re.search(r"\d+(?:\.\d+)?", str(v))
-        if not m:
-            return None
-        x = float(m.group(0))
-    if x < 0 or x > 100:
+        s = str(v)
+        mf = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", s)
+        if mf and float(mf.group(2)) > 0:
+            x = 100.0 * float(mf.group(1)) / float(mf.group(2))
+        else:
+            m = re.search(r"\d+(?:\.\d+)?", s)
+            if not m:
+                return None
+            x = float(m.group(0))
+    if x < 0:
         return None
+    if x > 100:
+        x = 100.0
     return round(x / 100.0, 3)
 
 
@@ -230,17 +250,10 @@ def _ui_parse(txt):
             "target": _ui_name(obj.get("target"))}
 
 
-def read_ui(im, lp=None, force=False):
-    """视觉模型读左上角玩家框 + 目标框，一次返回：
-      hp        自身血量比例 0..1（直接读玩家框里的百分比文字）
-      target_hp 目标血量比例 0..1（没有目标为 None）
-      target    目标名字（没有目标为 None）
-    结果缓存 UI_CACHE_SEC 秒，同一帧的 hp/目标/名字共享一次调用；force=True 强制重读（如按 Tab / 攻击后）。
-    模型失败时沿用上次结果，不抛异常。不再使用任何血条像素/颜色判断。"""
+def _ui_fetch_locked(im, lp=None):
+    """调用一次视觉模型读左上角玩家框 + 目标框并更新 _UI_LAST（调用方需持有 _UI_LOCK）。"""
     global _UI_LAST
     now = time.time()
-    if not force and _UI_LAST["ok"] and (now - _UI_LAST["ts"]) < UI_CACHE_SEC:
-        return _UI_LAST
     last_err = ""
     for _ in range(2):
         try:
@@ -279,6 +292,61 @@ def read_ui(im, lp=None, force=False):
     _UI_LAST["ts"] = now - UI_CACHE_SEC + 0.5     # 半秒后再重试，避免每轮都卡在失败请求上
     _UI_LAST["ok"] = _UI_LAST["hp"] is not None
     return _UI_LAST
+
+
+def read_ui(im, lp=None, force=False):
+    """视觉模型读左上角玩家框 + 目标框，一次返回：
+      hp        自身血量比例 0..1（直接读玩家框里的百分比文字）
+      target_hp 目标血量比例 0..1（没有目标为 None）
+      target    目标名字（没有目标为 None）
+    farm 主循环里后台线程（ui_reader_start）持续刷新，非 force 直接返回最近缓存、绝不阻塞主循环；
+    force=True 才同步重读（仅回血/死亡确认/Tab 校验等必须拿到新值的场景）。
+    未启动后台线程时（测试/其他脚本）保持原同步读取 + 1s 缓存。模型失败沿用上次结果，不抛异常。"""
+    t_call = time.time()
+    if not force:
+        if _UI_BG_STARTED:
+            return _UI_LAST
+        if _UI_LAST["ok"] and (t_call - _UI_LAST["ts"]) < UI_CACHE_SEC:
+            return _UI_LAST
+    with _UI_LOCK:
+        if force and _UI_BG_STARTED and _UI_LAST["ok"] and _UI_LAST["ts"] >= t_call:
+            return _UI_LAST          # 后台刚好在本次调用开始后读到了新结果 → 直接复用，不重复请求
+        return _ui_fetch_locked(im, lp)
+
+
+def _ui_bg_loop():
+    """后台线程：持续用视觉模型读左上角界面（每轮模型约 2~4s），主循环只取最新缓存，不等模型。"""
+    while not _UI_BG_STOP:
+        try:
+            if pausectl.is_paused():
+                time.sleep(0.3)
+                continue
+            if HWND is not None and noca.foreground()[0] != HWND:
+                time.sleep(0.25)      # 游戏不在前台（输入框/切窗口）不截屏
+                continue
+            im = mn.grab()
+            with _UI_LOCK:
+                _ui_fetch_locked(im, _UI_BG_LOG)
+        except Exception:
+            time.sleep(0.5)
+        time.sleep(0.05)
+
+
+def ui_reader_start(lp=None):
+    """启动界面异步读取线程（farm main 调用一次）"""
+    global _UI_BG_STARTED, _UI_BG_STOP, _UI_BG_THREAD, _UI_BG_LOG
+    _UI_BG_LOG = lp
+    _UI_BG_STOP = False
+    if _UI_BG_STARTED and _UI_BG_THREAD is not None and _UI_BG_THREAD.is_alive():
+        return
+    _UI_BG_STARTED = True
+    _UI_BG_THREAD = threading.Thread(target=_ui_bg_loop, name="ui-reader", daemon=True)
+    _UI_BG_THREAD.start()
+
+
+def ui_reader_stop():
+    global _UI_BG_STOP
+    _UI_BG_STOP = True
 
 
 def hp_fraction(im, lp=None, force=False):
@@ -575,8 +643,119 @@ def loot_corpse(ch, lp, anchor, tag="loot"):
 
 # ---------------- 战斗 ----------------
 
-ATTACK_BATCH = 5          # 每次调用连按 5 次 1
-ATTACK_INTERVAL = 1000    # 连按间隔 1000ms（实测 NOCA 单次调用开销 ~1.9s，批量按才能做到约 1 次/秒）
+ATTACK_BATCH = 3          # 每次调用连按 3 次 1（按 GCD 间隔，约 2.2s 一批，便于及时响应战斗）
+
+
+# ---------------- 战斗急速直发按键（绕过 NOCA 每次 2~3s 的往返，做到真正“马上反击”） ----------------
+_user32 = ctypes.windll.user32
+_VK = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "shift": 0x10,
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "insert": 0x2D, "delete": 0x2E,
+    "numlock": 0x90, "capslock": 0x14, "`": 0xC0, "-": 0xBD, "=": 0xBB,
+    "[": 0xDB, "]": 0xDD, "\\": 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+}
+for _i in range(10):
+    _VK[str(_i)] = 0x30 + _i
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    _VK[_c] = ord(_c.upper())
+for _i in range(1, 13):
+    _VK["f%d" % _i] = 0x6F + _i
+
+
+def _vk_of(key):
+    return _VK.get(str(key).strip().lower())
+
+
+def fast_ready(lp=None, wait=0):
+    """游戏窗口在前台才直接发送按键（否则可等待切回；仍不行返回 False，调用方回退 NOCA）"""
+    try:
+        if noca.foreground()[0] == HWND:
+            return True
+        if wait <= 0:
+            return False
+        return ensure_fg(wait, lp)
+    except Exception:
+        return False
+
+
+def fast_tap(key, presses=1, interval_ms=0, hold_ms=28):
+    """直接发送单键连按（keybd_event 到前台游戏窗口，毫秒级，无 NOCA 2~3s 往返）。
+    interval_ms = 两次按下的间隔（GCD+余量），避免按空。返回 False 表示按键映射未知，由调用方回退 NOCA。"""
+    vk = _vk_of(key)
+    if vk is None:
+        return False
+    for i in range(presses):
+        _user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(hold_ms / 1000.0)
+        _user32.keybd_event(vk, 0, 2, 0)
+        if i + 1 < presses:
+            rest = (interval_ms - hold_ms) / 1000.0
+            if rest > 0:
+                time.sleep(rest)
+    return True
+
+
+def fast_hotkey(keys):
+    """直接发送组合键（如 ctrl+f3 变猎豹），返回 False 表示无法映射 → 回退 NOCA"""
+    vks = [_vk_of(k) for k in keys]
+    if not vks or any(v is None for v in vks):
+        return False
+    for v in vks[:-1]:
+        _user32.keybd_event(v, 0, 0, 0)
+        time.sleep(0.03)
+    last = vks[-1]
+    _user32.keybd_event(last, 0, 0, 0)
+    time.sleep(0.05)
+    _user32.keybd_event(last, 0, 2, 0)
+    for v in reversed(vks[:-1]):
+        _user32.keybd_event(v, 0, 2, 0)
+    return True
+
+
+def fast_attack_step(attack_key, presses, interval_ms, back_key=None, back_ms=0):
+    """战斗中一步动作：按 1 攻击（间隔符合 GCD+余量），同时按住 S 后退 back_ms（真正边打边退）。
+    全程直接键鼠事件、毫秒级完成，不等 NOCA 往返/模型。返回 False 表示按键映射缺失 → 调用方走 NOCA 兜底。"""
+    vk_a = _vk_of(attack_key)
+    if vk_a is None:
+        return False
+    vk_b = _vk_of(back_key) if (back_key and back_ms > 0) else None
+    t0 = time.time()
+    t_back = t0
+    back_release = t0 + back_ms / 1000.0
+    try:
+        presses = max(1, int(presses))
+        for i in range(presses):
+            _user32.keybd_event(vk_a, 0, 0, 0)
+            time.sleep(0.03)
+            _user32.keybd_event(vk_a, 0, 2, 0)
+            if i == 0 and vk_b is not None:
+                # 第一下先按出去（避免移动中按不出技能），紧接着按住 S 后退
+                _user32.keybd_event(vk_b, 0, 0, 0)
+                t_back = time.time()
+                back_release = t_back + back_ms / 1000.0
+            if i + 1 < presses:
+                target = t0 + (i + 1) * interval_ms / 1000.0
+            elif vk_b is not None:
+                target = back_release
+            else:
+                break
+            while True:
+                now = time.time()
+                if vk_b is not None and now >= back_release:
+                    _user32.keybd_event(vk_b, 0, 2, 0)
+                    vk_b = None
+                if now >= target:
+                    break
+                nxt = target
+                if vk_b is not None:
+                    nxt = min(nxt, back_release)
+                time.sleep(max(0.0, min(0.05, nxt - now)))
+    finally:
+        if vk_b is not None:
+            _user32.keybd_event(vk_b, 0, 2, 0)
+    return True
 
 
 def press_one(ch, lp, presses=1, interval_ms=0):
@@ -941,27 +1120,61 @@ def ensure_form(ch, lp, want, tries=6):
 
 def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
     """回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
-    直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量"""
+    直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量。
+    读条期间持续检测左下角战斗记录刷新：一旦刷新（遭到攻击）立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。"""
+    global HEAL_INTERRUPT_TS
     im = mn.grab()
+    prev_m = combat_log_mask(im)
+
+    def log_refreshed():
+        nonlocal prev_m
+        cur = combat_log_mask(mn.grab())
+        chg = combat_log_changed(prev_m, cur)
+        if cur is not None:
+            prev_m = cur
+        return chg
+
     hp0 = hp_fraction(im, lp, force=True)
     log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
+    if log_refreshed():
+        HEAL_INTERRUPT_TS = time.time()
+        log("  ! 回血前战斗记录刷新（正在战斗/挨打）→ 不变人形，立即反击", lp)
+        return False
     if ensure_form(ch, lp, "humanoid") != "humanoid":
         log("  ! 变人形失败 → 本次不回血", lp)
         return False
-    ensure_fg(15, lp)
-    r = ch.key(K_SELF)                      # 选自己
-    if not r.get("ok"):
-        fail_note(ch, r, lp, "选自己（%s）" % K_SELF)
-    time.sleep(0.3)
+    interrupted = False
+    if log_refreshed():
+        interrupted = True
+        HEAL_INTERRUPT_TS = time.time()
+        log("  ! 回血期间战斗记录刷新（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+    if not interrupted:
+        ensure_fg(15, lp)
+        r = ch.key(K_SELF)                      # 选自己
+        if not r.get("ok"):
+            fail_note(ch, r, lp, "选自己（%s）" % K_SELF)
+        time.sleep(0.3)
     last = hp0
     stagnant = 0
     for i in range(max_rounds):
+        if interrupted:
+            break
         pausectl.wait_if_paused(lp, log)
         ensure_fg(10, lp)
         r2 = ch.key(K_HUMAN_HEAL)
         if not r2.get("ok"):
             fail_note(ch, r2, lp, "按 %s 回血" % K_HUMAN_HEAL)
-        time.sleep(3.7)                   # 等读条（治疗之触最长 3.5s）+ 生效
+        # 等读条（治疗之触最长 3.5s）+ 生效；拆成小步持续监听战斗记录，被攻击立刻中断，不站着读条挨打
+        t_wait = time.time()
+        while time.time() - t_wait < 3.7:
+            time.sleep(0.2)
+            if log_refreshed():
+                interrupted = True
+                HEAL_INTERRUPT_TS = time.time()
+                log("  ! 回血期间战斗记录刷新（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+                break
+        if interrupted:
+            break
         hp = hp_fraction(mn.grab(), lp, force=True)
         if hp <= 0.02:                    # 偶发读不到 → 再读一次
             time.sleep(0.35)
@@ -970,7 +1183,9 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         if hp > 0.02 and hp >= target:
             break
         if hp > 0.02 and hp < last - 0.05:
+            HEAL_INTERRUPT_TS = time.time()
             log("  ! 回血期间血量反而下降（遭到攻击）→ 停止回血", lp)
+            interrupted = True
             break
         if hp > 0.02 and hp <= last + 0.01:
             stagnant += 1
@@ -981,6 +1196,15 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
             stagnant = 0
         if hp > 0.02:
             last = hp
+    if interrupted:
+        # 被打断：不耽误时间按 Esc（慢），立即直接变回猎豹，让主循环马上进入战斗反击
+        f_now = form_of(mn.grab())
+        if f_now in ("humanoid", "bear"):
+            if fast_ready(lp, wait=5) and fast_hotkey(FORM_KEYS["cat"]):
+                log("  ! 回血被打断 → 立即变回猎豹（不等 NOCA）", lp)
+            else:
+                ensure_form(ch, lp, "cat")
+        return False
     im = mn.grab()
     hp = hp_fraction(im, lp, force=True)
     log("  回血结束：HP %.0f%%%s" % (
@@ -1385,7 +1609,7 @@ def resolve_targets(quest_specs, mob_specs, lp):
 
 
 def main():
-    global GW, PID, HWND, RECT, VIS, VX, VY, VW, VH, CENTER, CENTER_DESK
+    global GW, PID, HWND, RECT, VIS, VX, VY, VW, VH, CENTER, CENTER_DESK, HEAL_INTERRUPT_TS
     ap = argparse.ArgumentParser()
     ap.add_argument("--quest-id", type=int, default=None, help="任务 id（从 pfQuest 数据库查目标怪与刷新点），如 6042")
     ap.add_argument("--quest", action="append", default=[],
@@ -1460,6 +1684,12 @@ def main():
         time.sleep(1.0)
     ch = mn.Chain()
     ch.refresh()
+    # 界面识别（血量/目标框）放后台线程持续刷新：主循环只读最新缓存，战斗动作绝不等模型返回
+    try:
+        read_ui(mn.grab(), lp, force=True)      # 启动时同步读一次，拿到初始血量供启动回血判断
+    except Exception as e:
+        log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
+    ui_reader_start(lp)
 
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
@@ -1496,8 +1726,12 @@ def main():
     hit_ok = False         # 当前目标是否已成功击中过（目标掉过血）；击中后战斗中停止后退，避免引更多怪
     hit_presses = 0        # 连续按 1 没对目标造成伤害的批次数（自己被怪打不算“有输出”）
     no_dmg_batches = 0     # 同上累计值；用于“目标不掉血 → 先排查朝向/距离”
-    t_hp_min = 1.0
-    p_hp_min = 1.0
+    back_steps = 0         # 本场战斗已经边打边按 S 后退的步数（最多 COMBAT_BACK_MAX=3 步）
+    last_tab_ts = 0.0      # 战斗中快速 Tab 选最近目标的时间（短时间避免重复 Tab）
+    last_attack_ts = 0.0   # 最近一次按 1 的时间：按 GCD+余量节流，避免连续两次落在同一 GCD 里按空
+    last_fast_log = 0.0    # 上次输出“检测到战斗状态 → 立即反击”日志的时间
+    t_hp_min = None        # 当前目标见过的最高血量基线（None=尚未建立；目标掉血才说明自己打中）
+    p_hp_min = None        # 自身血量基线（用于攻击批次内判断自身掉血）
     approach_n = 0
     add_seen = []
     fix_n = 0              # 当前目标“按 1 没伤害”后做姿态/位置修正的次数
@@ -1569,30 +1803,13 @@ def main():
         if cur_mask is not None:
             prev_log_mask = cur_mask
 
-        # 战斗中快速反击：已确认在战斗（自身掉血/打中过/战斗记录延续）且当前是人形/熊
-        # → 直接按形态键变猎豹并紧接着连按 1，变身与攻击连成一个动作；不先等模型读血量/目标。
-        fast_fight = bool(engaged or hit_ok or
-                          combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts))
-        form_fast = form_of(im)
-        if fast_fight and form_fast in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
-            last_form_try = time.time()
-            ensure_fg(15, lp)
-            kr = ch.hotkey(FORM_KEYS["cat"])
-            if kr.get("ok"):
-                log("  ! 战斗中（形态=%s）→ 立即变猎豹（%s）并紧接着按 1 反击（不等模型）" % (
-                    form_fast, "+".join(FORM_KEYS["cat"])), lp)
-                time.sleep(0.15)
-                presses += COMBAT_FORM_PRESSES
-                if not press_one(ch, lp, COMBAT_FORM_PRESSES, ATTACK_INTERVAL):
-                    continue
-                time.sleep(0.25)
-                continue
-            fail_note(ch, kr, lp, "战斗变猎豹反击")
-
-        hp = hp_fraction(im, lp)                 # 读左上角血量/目标框（1s 内复用缓存，不每轮硬等模型）
-        # 战斗状态判断（两个独立信号，取最近一次）：
-        # ① 自身掉血 = 正在被攻击（没选中目标/看不到名字板也能知道在挨打）
-        # ② 左下角常开的战斗记录刷新 = 还在战斗中（比“目标框/名字板/掉血”可靠得多）
+        # 界面信息（血量/目标框）只读后台线程持续刷新的模型缓存 —— 绝不阻塞主循环、不等模型返回。
+        # 自身掉血 / 目标掉血（自己打中）都根据缓存的变化更新战斗信号。
+        ui = read_ui(im, lp)
+        hp = ui.get("hp")
+        hp = float(hp) if hp is not None else 0.0
+        t_hp_ui = ui.get("target_hp")
+        alive = target_alive(im)
         if hp > 0.02:
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.012:
                 last_hurt_ts = now
@@ -1600,17 +1817,33 @@ def main():
                     log("  ! 自身掉血 %.0f%% → %.0f%%（正在被攻击）" % (prev_hp * 100, hp * 100), lp)
                     last_hurt_log = now
             prev_hp = hp
-        last_combat_ts = max(last_hurt_ts, last_log_ts)
+        if alive and t_hp_ui is not None:
+            if t_hp_min is None:
+                t_hp_min = t_hp_ui
+            elif t_hp_ui < t_hp_min - 0.008:
+                if not hit_ok:
+                    log("  ✓ 已击中目标（目标HP %d%%）→ 停止后退，原地打" % (t_hp_ui * 100), lp)
+                hit_ok = True
+                engaged = True
+                last_our_hit_ts = now
+                last_drop_ts = now
+                no_dmg_batches = 0
+                fix_n = 0
+                t_hp_min = t_hp_ui
+                if fight_t0 == 0.0:
+                    fight_t0 = now
+                    fight_hp0 = hp if hp > 0.02 else (prev_hp if prev_hp and prev_hp > 0.02 else 1.0)
+                    fight_thp0 = t_hp_ui
+
         in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标为准，战斗记录只在已确认战斗后延续
         stable = (now - max(last_hurt_ts, last_our_hit_ts)) >= HEAL_STABLE_SEC  # 最近 2s 没有战斗动静 → 可以停下来回血
         in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
-        alive = target_alive(im)
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
 
         # 低血量且目标几乎满血（>90%）：硬拼不划算 → 按 NumLock 保持奔跑拉开距离，脱战后回血。
         # 其余低血量情况（目标已掉血 ≤90%）一律优先把当前目标打完 —— 战斗中只考虑“打”或“跑”，不中途分心
-        thp_low = target_hp_frac(im) if (hp > 0.02 and hp < 0.30 and alive) else 0.0
+        thp_low = t_hp_ui if (hp > 0.02 and hp < 0.30 and alive and t_hp_ui is not None) else 0.0
         if hp > 0.02 and hp < 0.30 and alive and in_fight_now and thp_low > LOWHP_RUN_TARGET_HP:
             im.save(os.path.join(HERE, "shots", "farm_lowhp.png"))
             log("血量过低 %.0f%% 且怪几乎满血（目标HP %.0f%%）→ NumLock 保持奔跑，脱战后再回血" % (
@@ -1627,6 +1860,10 @@ def main():
             fix_n = 0
             face_streak = 0
             approach_n = 0
+            back_steps = 0
+            t_hp_min = None
+            p_hp_min = None
+            last_tab_ts = 0.0
             last_bar = None
             cur_pos = None
             empty_scans = 0
@@ -1643,31 +1880,121 @@ def main():
             log("血量过低 %.0f%% 但目标 HP 已降到 %.0f%% → 优先打完当前目标，打完再回血" % (
                 hp * 100, thp_low * 100), lp)
 
-        # 回血触发时机：启动脚本 / 战斗结束 / 逃跑过程中及脱战后 —— 只要当前没在战斗（最近 2s 没掉血）
-        # 且 HP < heal_hp，就变人形按 1 回血，回完再干别的（寻怪、拾取、buff 都让路）。
-        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
-                and time.time() >= next_heal:
-            heal_blocked = False
-            if not stable:
-                # 刚还在掉血：先停下等 2s 确认脱战；等待期间又挨打（或等超 3s）→ 不硬等，交给战斗/逃跑流程
-                if heal_wait_t0 == 0.0:
-                    heal_wait_t0 = now
-                elif last_combat_ts > heal_wait_t0 or now - heal_wait_t0 >= 3.0:
-                    heal_wait_t0 = 0.0
-                    heal_blocked = True
-                if not heal_blocked:
-                    time.sleep(0.6)
-                    continue
-            if not heal_blocked:
-                heal_wait_t0 = 0.0
-                ok = heal_self(ch, lp, heal_hp)
-                next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
+        # ============ 战斗状态：立刻做三个动作（绝不等待模型/截图反馈） ============
+        #   ① 人形/熊 → 按形态键变猎豹（已是猎豹则跳过）
+        #   ② 还没击中过目标，且后退未满 3 步 → 按 S 后退一步（怪会追到正面）
+        #   ③ 紧接着连按 1 攻击（按 GCD+80ms 的间隔，不按空）
+        # 脱战确认前（任何战斗信号存在）绝不变回人形、绝不进入回血。
+        fast_fight = bool(in_fight_now)
+        if fast_fight and (not alive) and was_fighting and (t_hp_min is not None or hit_ok or engaged):
+            # 之前确实选到过存活目标、现在目标框缓存读不到存活目标（多为击杀）→ 退出快速循环，
+            # 交给后面死亡/拾取流程同步确认；如果只是刚 Tab/缓存还没更新（t_hp_min 为 None），继续快速攻击
+            fast_fight = False
+        if fast_fight:
+            if now - last_fast_log > 15.0:
+                last_fast_log = now
+                log("  ! 检测到战斗状态 → 立即变猎豹 + 按 1 反击，同时按 S 后退（最多 %d 步，不等模型）" % COMBAT_BACK_MAX, lp)
+            if alive:
+                engaged = True
+            was_fighting = True
+            transformed = False
+            f_now = form_of(im)
+            if f_now in ("humanoid", "bear") and now - last_form_try > 6.0:
+                last_form_try = now
+                if fast_ready(lp, wait=10) and fast_hotkey(FORM_KEYS["cat"]):
+                    transformed = True
+                    last_attack_ts = time.time()     # 变身也走一次 GCD → 按 1 等够 GCD 再按，避免按空
+                    log("  ! 战斗中（形态=%s）→ 立即变猎豹（%s），不等模型" % (
+                        f_now, "+".join(FORM_KEYS["cat"])), lp)
+                    time.sleep(0.15)
+                else:
+                    ensure_fg(15, lp)
+                    kr = ch.hotkey(FORM_KEYS["cat"])
+                    if kr.get("ok"):
+                        transformed = True
+                        last_attack_ts = time.time()
+                        log("  ! 战斗中（形态=%s）→ 立即变猎豹（%s），不等模型" % (
+                            f_now, "+".join(FORM_KEYS["cat"])), lp)
+                        time.sleep(0.15)
+                    else:
+                        fail_note(ch, kr, lp, "战斗变猎豹")
+            if (not alive) and now - last_tab_ts > 4.0:
+                # 目标框缓存里没目标但仍在战斗（正在挨打）→ 快速 Tab 选最近的怪，不等模型校验名字
+                if fast_ready(lp, wait=5) and fast_tap(K_TAB):
+                    ok_tab = True
+                else:
+                    r = ch.key(K_TAB)
+                    ok_tab = bool(r.get("ok"))
+                    if not ok_tab:
+                        fail_note(ch, r, lp, "战斗 Tab 选目标")
+                if ok_tab:
+                    last_tab_ts = now
+                    verified = True
+                    verified_name = ""
+                    t_hp_min = None
+                    p_hp_min = None
+                    hit_ok = False
+                    presses = 0
+                    hit_presses = 0
+                    no_dmg_batches = 0
+                    fix_n = 0
+                    face_streak = 0
+                    approach_n = 0
+                    log("  ! 战斗中 → 快速 Tab 选最近目标反击（不等模型/不挑任务怪）", lp)
+                    if not fast_ready(lp):
+                        time.sleep(0.15)
+            # 按 1 频率 = 技能条 GCD + 80ms：距上次按 1 不足一个 GCD 就等到时间再按（不按空）
+            wait_g = last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time()
+            if wait_g > 0.01:
+                time.sleep(min(wait_g, 2.0))
+            do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX
+            presses += 1
+            last_attack_ts = time.time()
+            # 直接键鼠事件：按 1 攻击 +（未命中且未满 3 步时）同时按住 S 后退 COMBAT_BACK_MS
+            if fast_ready(lp, wait=5) and fast_attack_step(
+                    K_ATTACK, 1, ATTACK_INTERVAL,
+                    K_BACKWARD if do_back else None, COMBAT_BACK_MS if do_back else 0):
+                if do_back:
+                    back_steps += 1
+                    log("  ! 战斗中 → 边按 1 边按 S 后退（第 %d/%d 步，不等模型）" % (
+                        back_steps, COMBAT_BACK_MAX), lp)
+                time.sleep(0.03)
                 continue
-        else:
-            heal_wait_t0 = 0.0
+            # 兜底：直接按键不可用（窗口不在前台/按键映射未知）→ 走 NOCA
+            if do_back:
+                r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
+                if r.get("ok"):
+                    back_steps += 1
+                    log("  ! 战斗中 → 边打边退（按 S 第 %d/%d 步，不等模型）" % (
+                        back_steps, COMBAT_BACK_MAX), lp)
+                else:
+                    fail_note(ch, r, lp, "战斗中后退：按 S ")
+                time.sleep(0.1)
+            if not press_one(ch, lp, 1, 0):
+                continue
+            time.sleep(0.2)
+            continue
+
+        # 回血触发：必须确认已脱战（没有任何战斗信号、最近 2s 没掉血/没打中、最近 2s 战斗记录没刷新、
+        # 启动后至少观察 2s、没在打怪、不在拉怪等待窗口）。脱战前绝不切人形回血。
+        if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
+                and (not in_fight_now) and (not engaged) and (not hit_ok) and stable \
+                and (last_log_ts <= 0 or (now - last_log_ts) >= HEAL_STABLE_SEC) \
+                and (now - t0) >= HEAL_STABLE_SEC \
+                and (last_pull_ts <= 0 or (now - last_pull_ts) >= PULL_GRACE_SEC) \
+                and time.time() >= next_heal:
+            ok = heal_self(ch, lp, heal_hp)
+            if HEAL_INTERRUPT_TS > 0 and time.time() - HEAL_INTERRUPT_TS < 30.0:
+                # 回血被打断 = 正在战斗 → 立即触发快速反击（不等模型下一次读血量）
+                last_hurt_ts = max(last_hurt_ts, HEAL_INTERRUPT_TS)
+                last_log_ts = max(last_log_ts, HEAL_INTERRUPT_TS)
+                HEAL_INTERRUPT_TS = 0.0
+            next_heal = 0.0 if ok else time.time() + 5.0   # 失败（被打断/没效果）→ 5s 后再试，不停机
+            continue
 
         # 常驻 buff：没有活目标、不在战斗、不欠拾取时，到期就变人形补（德鲁伊：野性印记 6 / 荆棘术 g；其他职业预留）
         if buffs and (not alive) and (not was_fighting) and (not need_loot) and (not in_combat) \
+                and (not in_fight_now) and (not engaged) and (not hit_ok) \
                 and (heal_hp <= 0 or hp >= heal_hp) \
                 and (now - t0) > 4.0 and hp > 0.05 and time.time() >= next_buff:
             due = buff_due(buffs, buff_last, now)
@@ -1704,6 +2031,9 @@ def main():
                     hit_ok = False
                     fix_n = 0
                     face_streak = 0
+                    back_steps = 0
+                    t_hp_min = None
+                    p_hp_min = None
                     continue
                 if not nm:
                     log("  ! 目标名模型两次都没读出 → 目标框有血条，先不校验直接打", lp)
@@ -1716,9 +2046,10 @@ def main():
             face_streak = 0
             engaged = False
             hit_ok = False
+            back_steps = 0
             add_seen = []
-            t_hp_min = target_hp_frac(im)
-            p_hp_min = hp if hp > 0.02 else 1.0
+            t_hp_min = None         # 下一轮用后台缓存的目标血量建立基线（避免旧目标血量误判掉血）
+            p_hp_min = hp if hp > 0.02 else None
             no_dmg_batches = 0
             fight_t0 = 0.0          # 等真正打中目标（目标掉血）后再开始计时
             fight_hp0 = None
@@ -1744,21 +2075,27 @@ def main():
             f_now = form_of(im)
             if f_now in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
                 last_form_try = time.time()
-                ensure_fg(10, lp)
-                kr = ch.hotkey(FORM_KEYS["cat"])
-                if kr.get("ok"):
+                if fast_ready(lp, wait=10) and fast_hotkey(FORM_KEYS["cat"]):
                     just_formed = True
                     log("  变猎豹形态（%s）→ 紧接着%s（不等模型）" % (
                         "+".join(FORM_KEYS["cat"]), "按 1 反击" if forced else "拉怪并直接攻击"), lp)
                     time.sleep(0.15)
                 else:
-                    fail_note(ch, kr, lp, "拉怪前变猎豹")
+                    ensure_fg(10, lp)
+                    kr = ch.hotkey(FORM_KEYS["cat"])
+                    if kr.get("ok"):
+                        just_formed = True
+                        log("  变猎豹形态（%s）→ 紧接着%s（不等模型）" % (
+                            "+".join(FORM_KEYS["cat"]), "按 1 反击" if forced else "拉怪并直接攻击"), lp)
+                        time.sleep(0.15)
+                    else:
+                        fail_note(ch, kr, lp, "拉怪前变猎豹")
             if forced:
-                log("  ✓ 目标%s（战斗记录已确认，HP≈%d%%）→ 直接按 1 反击（不按 C 拉怪）" % (
-                    (" " + nm) if nm else "（未校验名字）", t_hp_min * 100), lp)
+                log("  ✓ 目标%s（战斗状态已确认，HP≈%d%%）→ 直接按 1 反击（不按 C 拉怪）" % (
+                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100), lp)
             else:
                 log("  ✓ 目标%s（目标框血条已确认，HP≈%d%%）→ 按 C 拉怪并直接按 1 攻击" % (
-                    (" " + nm) if nm else "（未校验名字）", t_hp_min * 100), lp)
+                    (" " + nm) if nm else "（未校验名字）", (t_hp_ui or 0.0) * 100), lp)
                 r = ch.key(K_PULL)
                 if not r.get("ok"):
                     log("  按 C 拉怪失败: %s" % str(r)[:80], lp)
@@ -1784,16 +2121,23 @@ def main():
                 f = form_of(im)
                 if (not fresh_pull) and f in ("humanoid", "bear") and time.time() - last_form_try > 6.0:
                     last_form_try = time.time()
-                    ensure_fg(15, lp)
-                    kr = ch.hotkey(FORM_KEYS["cat"])
-                    if kr.get("ok"):
+                    if fast_ready(lp, wait=15) and fast_hotkey(FORM_KEYS["cat"]):
                         just_formed = True
                         log("  ! 形态=%s → 变猎豹（%s）并紧接着按 1 %s（不等模型）" % (
                             f, "+".join(FORM_KEYS["cat"]),
                             "反击" if in_fight_now else "攻击"), lp)
                         time.sleep(0.15)
                     else:
-                        fail_note(ch, kr, lp, "变猎豹")
+                        ensure_fg(15, lp)
+                        kr = ch.hotkey(FORM_KEYS["cat"])
+                        if kr.get("ok"):
+                            just_formed = True
+                            log("  ! 形态=%s → 变猎豹（%s）并紧接着按 1 %s（不等模型）" % (
+                                f, "+".join(FORM_KEYS["cat"]),
+                                "反击" if in_fight_now else "攻击"), lp)
+                            time.sleep(0.15)
+                        else:
+                            fail_note(ch, kr, lp, "变猎豹")
             tbar = (nearest_bar(bars, last_bar) if last_bar is not None else None) or (bars[0] if bars else None)
             # 拉怪后的短暂等待窗口（按 C 可能打空/够不到远处目标）：先原地按 1 等怪物过来，过了窗口还没反应就不算战斗
             pull_grace = fresh_pull or (last_pull_ts > 0 and (time.time() - last_pull_ts) < PULL_GRACE_SEC)
@@ -1816,18 +2160,24 @@ def main():
                         log("  ↻ 转身正对时目标名字板跟丢 → 下轮重新找", lp)
                     continue
             # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
-            # 每隔一轮用左键拖拽调整镜头视角（视野被树木/建筑/地形遮挡时换角度）
-            backpedal = (in_combat or engaged) and (not hit_ok) and (not fresh_pull) and (not pull_grace) and (not just_formed)   # 刚拉怪/刚变身/等待期间先直接按 1，不后退
+            # 最多退 COMBAT_BACK_MAX 步；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
+            backpedal = (in_combat or engaged) and (not hit_ok) and (back_steps < COMBAT_BACK_MAX) \
+                and (not fresh_pull) and (not pull_grace) and (not just_formed)   # 刚拉怪/刚变身/等待期间先直接按 1，不后退
             if backpedal:
                 r = ch.hold(K_BACKWARD, COMBAT_BACK_MS)
-                if not r.get("ok"):
+                if r.get("ok"):
+                    back_steps += 1
+                else:
                     fail_note(ch, r, lp, "战斗中后退：按 S ")
                 time.sleep(0.15)
                 combat_view_tweak(ch, lp, fix_n)
             batch = COMBAT_BACK_PRESSES if backpedal else ATTACK_BATCH
             presses += batch
-            if not press_one(ch, lp, batch, ATTACK_INTERVAL):
-                continue
+            # 攻击批次同样优先用直接按键（毫秒级，按 GCD+80ms 间隔），不再每个批次等 NOCA 2~3s 往返
+            if not (fast_ready(lp, wait=0) and fast_tap(K_ATTACK, batch, ATTACK_INTERVAL)):
+                if not press_one(ch, lp, batch, ATTACK_INTERVAL):
+                    continue
+            last_attack_ts = time.time()
             time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
             im2 = mn.grab()
             # 攻击批次前后对比战斗记录：批次期间记录刷新过 → 仍在战斗（及时更新，避免长按期间漏判）
@@ -1839,8 +2189,7 @@ def main():
                     last_log_log = time.time()
             if m2 is not None:
                 prev_log_mask = m2
-            read_ui(im2, lp, force=True)    # 攻击后强制重读模型（目标HP/自身HP）
-            if not target_alive(im2):
+            if not target_alive(im2):       # 只读后台缓存，不再强制等模型
                 continue                    # 目标没了 → 下一轮走死亡/拾取
             hp2 = hp_fraction(im2)
             t_hp2 = target_hp_frac(im2)
@@ -1849,13 +2198,15 @@ def main():
             if b2:
                 last_bar = (b2[0], b2[1])
 
-            dropped = (t_hp_min - t_hp2) >= 0.008        # 打中了（目标掉血，约 1 像素血条）
-            hurt = 0.02 < hp2 < p_hp_min - 0.012         # 自己掉血 = 已在战斗中
+            dropped = (t_hp_min is not None and t_hp2 > 0.02 and (t_hp_min - t_hp2) >= 0.008)  # 打中了（目标掉血）
+            hurt = (p_hp_min is not None and hp2 > 0.02 and hp2 < p_hp_min - 0.012)           # 自己掉血 = 已在战斗中
             if dropped:
                 t_hp_min = t_hp2
                 last_drop_ts = time.time()
                 last_our_hit_ts = last_drop_ts      # 自己确实打中了目标 = 战斗强信号
-            if hurt:
+            elif t_hp_min is None and t_hp2 > 0.02:
+                t_hp_min = t_hp2
+            if hp2 > 0.02:
                 p_hp_min = hp2
 
             if dropped:
@@ -1917,6 +2268,10 @@ def main():
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
+                    back_steps = 0
+                    t_hp_min = None
+                    p_hp_min = None
+                    last_tab_ts = 0.0
                     last_bar = None
                     cur_pos = None
                     fight_t0 = 0.0
@@ -1940,6 +2295,10 @@ def main():
                 fix_n = 0
                 face_streak = 0
                 approach_n = 0
+                back_steps = 0
+                t_hp_min = None
+                p_hp_min = None
+                last_tab_ts = 0.0
                 last_bar = None
                 cur_pos = None
                 fight_t0 = 0.0
@@ -1972,6 +2331,10 @@ def main():
                     fix_n = 0
                     face_streak = 0
                     approach_n = 0
+                    back_steps = 0
+                    t_hp_min = None
+                    p_hp_min = None
+                    last_tab_ts = 0.0
                     last_bar = None
                     fight_t0 = 0.0
                     fight_hp0 = None
@@ -2022,8 +2385,7 @@ def main():
             kills += 1
             log("  目标死亡（本轮共按 1 x%d，累计击杀 %d）" % (presses, kills), lp)
             was_fighting = False
-            last_our_hit_ts = 0.0   # 目标已死：清掉战斗强信号，避免附近别人打架的战斗记录让我们误以为还在战斗
-            last_hurt_ts = 0.0
+            last_our_hit_ts = 0.0   # 目标已死：清掉“自己打中”信号；保留 last_hurt_ts，最近还挨打就不会立刻变人形回血
             last_log_ts = 0.0
             need_loot = True
             loot_anchor = last_bar or CENTER
@@ -2034,6 +2396,10 @@ def main():
             hit_ok = False
             fix_n = 0
             face_streak = 0
+            back_steps = 0
+            t_hp_min = None
+            p_hp_min = None
+            last_tab_ts = 0.0
             verified = None
             empty_scans = 0
             cur_pos = None
@@ -2077,6 +2443,10 @@ def main():
                 fix_n = 0
                 face_streak = 0
                 approach_n = 0
+                back_steps = 0
+                t_hp_min = None
+                p_hp_min = None
+                last_tab_ts = 0.0
                 add_seen = []
                 empty_scans = 0
                 no_dmg_batches = 0
@@ -2134,6 +2504,7 @@ def main():
             ch.hold(K_TURN_R, 500)      # 换个方向跑
             time.sleep(0.3)
 
+    ui_reader_stop()
     log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
     print("LOG:", lp)
 

@@ -38,6 +38,11 @@ DEFAULTS = {
     "game": {
         "process": "Wow.exe",
     },
+    "combat": {
+        # 攻击连按间隔 = attack_gcd_ms + gcd_margin_ms（余量建议 50~100ms，避免按在公共冷却里按空）
+        "attack_gcd_ms": 1000,      # 猎豹形态技能 GCD（人形/法系技能为 1500）
+        "gcd_margin_ms": 80,
+    },
     "bindings": {
         "enabled": True,     # 从游戏 bindings-cache.wtf 读取实际按键
         "account": "",       # 指定账号目录；留空 = 自动取最近修改的 bindings-cache.wtf
@@ -357,6 +362,13 @@ def describe():
     for role in ROLE_ACTIONS:
         val, src = key(role, with_source=True)
         lines.append("  %-15s %-14s %s" % (role, val, _SRC_LABEL.get(src, src)))
+    lines.append("")
+    cm = c.get("combat") or {}
+    gcd = int(cm.get("attack_gcd_ms", DEFAULTS["combat"]["attack_gcd_ms"]))
+    margin = int(cm.get("gcd_margin_ms", DEFAULTS["combat"]["gcd_margin_ms"]))
+    lines.append("[combat]  战斗动作")
+    lines.append("  攻击连按间隔 = GCD %dms + 余量 %dms = %dms（按 1 的频率，按空可调大余量/按技能实际 GCD 改 attack_gcd_ms）" % (
+        gcd, margin, gcd + margin))
     lines.append("")
     lines.append("[buffs]  常驻 buff（farm.py 脱战自动补；interval_sec 秒补一次）")
     bl = c.get("buffs") or {}

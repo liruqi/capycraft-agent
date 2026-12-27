@@ -18,6 +18,12 @@
     "process": "Wow.exe"
   },
 
+  "combat": {
+    "_comment": "攻击连按间隔 = attack_gcd_ms + gcd_margin_ms；猎豹形态技能 GCD 默认 1000ms（人形/法系技能 1500ms），余量 50~100ms 避免按在冷却里按空",
+    "attack_gcd_ms": 1000,
+    "gcd_margin_ms": 80
+  },
+
   "bindings": {
     "enabled": true,
     "account": "",
