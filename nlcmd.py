@@ -1,6 +1,8 @@
 """自然语言命令解析 + 派发（中文 / English）。
 
 支持（命令行直接传文本，或 voicecmd.py 的 Alt+C 弹窗/语音输入调用）：
+  去做任务 [哈米亚的请求]        do quest <name>                 → 查 pfQuest 目标怪刷新区域（击杀目标 + 物品掉落怪）→ 寻路过去 → 到位后自动开始打这个任务
+  去任务区域 [哈米亚的请求]      quest area <name>               → 同上，但只前往区域、不自动打怪
   找npc交任务：[杀戮的理由]     turn in quest 杀戮的理由        → 查 pfQuest 交任务 NPC 坐标 → 寻路过去交任务
   找npc：纳萨诺斯·凋零者        find npc <name>                → 查 NPC 坐标并走过去
   打怪：毒性瘟疫蝙蝠,巨型瘟疫蝙蝠  farm mob <name> [, ...]        → 启动 farm.py 自动打怪
@@ -23,6 +25,15 @@ import pfdb
 
 BRACKET_RE = re.compile(r"[\[【（(「『\"“]([^\]】）)」』\"”]+)[\]】）)」』\"”]")
 FULLWIDTH = str.maketrans("０１２３４５６７８９，：；（）［］　", "0123456789,:;()[] ")
+
+# “去做任务 / 完成任务 / 任务区域 / do quest / quest area”触发词（交任务已在前面分支处理）
+_QUEST_TRIGGER_RE = re.compile(
+    r"(?:去|前往|过去|去到|到|跑|跑回)?\s*(?:做|完成|跑|清|刷|打|找|搞定)\s*(?:一下|个|完|这个|那个)?\s*任务"
+    r"|任务\s*(?:的)?\s*(?:区域|怪区|刷怪区|刷新区|地点|位置|地方|点)"
+    r"|do\s+(?:the\s+)?quest|go\s+(?:to\s+)?(?:the\s+)?quest(?:\s+area)?|quest\s+area",
+    re.I)
+# 说了“区域/只去”之类 → 只前往不打怪
+_QUEST_TRAVEL_ONLY_RE = re.compile(r"区域|怪区|刷怪区|刷新区|只去|仅去|先不(?:打|杀)|area", re.I)
 
 
 def norm(text):
@@ -101,8 +112,20 @@ def parse(text):
         title = _pick_title(m.group(1))
         return {"action": "findnpc", "npc": title, "text": raw}
 
+    # ---- 去做任务（前往任务目标区域；默认到位后开始打该任务，说“任务区域/只去”则只前往）----
+    m = _QUEST_TRIGGER_RE.search(raw)
+    if m:
+        after = _pick_title(raw[m.end():])
+        before = raw[:m.start()]
+        if not after and before:
+            before = re.sub(r"^\s*(?:去|前往|过去|去到|到|跑|跑回|帮我|请|把)+", "", before)
+            after = _pick_title(before)
+        title = after
+        travel_only = bool(_QUEST_TRAVEL_ONLY_RE.search(raw))
+        return {"action": "quest", "quest": title, "farm_after": not travel_only, "text": raw}
+
     # ---- 打怪 / 刷怪（也支持直接说任务名，如 打怪：[冬泉熊怪的威胁]）----
-    m = re.search(r"(?:打怪|刷怪|杀怪|去打|去刷|farm|kill)\s*[:：]?\s*(.+)", raw, re.I)
+    m = re.search(r"(?:去打怪|去刷怪|去杀怪|打怪|刷怪|杀怪|去打|去刷|farm|kill)\s*[:：]?\s*(.+)", raw, re.I)
     if m:
         mobs = _farm_titles(m.group(1))
         if mobs:
@@ -198,6 +221,26 @@ def resolve(plan):
             plan["error"] = "pfQuest 里没找到怪或任务：%s" % ", ".join(unknown)
         elif not mobs and not quests:
             plan["error"] = "没指定怪或任务"
+    elif act == "quest":
+        title = plan.get("quest") or ""
+        if not title:
+            plan["error"] = "没听清任务名，请按“去做任务 [任务名]”来说"
+            return plan
+        hit = pfdb.match_quest_name(title)
+        if not hit:
+            plan["error"] = "pfQuest 数据库里没找到任务：%s" % title
+            return plan
+        qid, qname, score = hit
+        try:
+            info = pfdb.quest_areas(qid)
+        except Exception as e:  # noqa: BLE001
+            plan["error"] = "读取任务 #%d 数据失败: %s" % (qid, str(e)[:100])
+            return plan
+        plan.update({"quest": qname, "quest_id": qid, "score": round(score, 2),
+                     "mobs": info["mobs"], "items": info["items"], "main_map": info["main_map"],
+                     "areas": info["areas"], "fallback": info["fallback"]})
+        if not info["areas"] and not info["fallback"]:
+            plan["error"] = "任务 [%s] (#%d) 在数据库里没有目标怪刷新点，也没有可用的接/交任务坐标" % (qname, qid)
     return plan
 
 
@@ -205,9 +248,12 @@ def describe(plan):
     """给用户看的一行/多行说明"""
     act = plan.get("action")
     if act == "unknown":
-        return "没听懂：%r（试试“找npc交任务：[任务名]” / “打怪：怪名” / “去 77,58” / “回血” / “停”）" % plan.get("text", "")
+        return ("没听懂：%r（试试“去做任务 [任务名]” / “找npc交任务：[任务名]” / “打怪：怪名” / "
+                "“去 77,58” / “回血” / “停”）" % plan.get("text", ""))
     if act == "help":
         return ("可用命令：\n"
+                "  去做任务 [任务名]      查 pfQuest 目标怪刷新区域 → 寻路过去，到位后自动开始打这个任务\n"
+                "  去任务区域 [任务名]    同上，但只前往区域、不自动打怪\n"
                 "  找npc交任务：[任务名]   查 pfQuest 交任务 NPC 并寻路过去交任务\n"
                 "  找npc：名字             查 NPC 坐标并走过去\n"
                 "  打怪：怪名[, 怪名2] / 打怪：[任务名]  启动自动打怪（可多个任务并行）\n"
@@ -236,6 +282,28 @@ def describe(plan):
         return "自动打怪：%s" % "，".join(parts)
     if act == "goto":
         return "走到地图坐标 (%.1f, %.1f)" % (plan["x"], plan["y"])
+    if act == "quest":
+        mobs = plan.get("mobs") or []
+        areas = plan.get("areas") or []
+        fb = plan.get("fallback") or []
+        lines = ["任务 [%s] (#%d%s)" % (plan["quest"], plan["quest_id"],
+                                      "" if plan.get("score", 1) >= 0.999 else " 语音容错%.2f" % plan["score"])]
+        if mobs:
+            txt = ", ".join("%s(%d%s)" % (m["name"] or "?", m["id"], "" if m.get("via") == "kill" else " 掉落")
+                            for m in mobs[:8])
+            if len(mobs) > 8:
+                txt += " 等 %d 种" % len(mobs)
+            lines.append("  目标怪 %s" % txt)
+        if areas:
+            lines.append("  刷新区域 %d 个（地图 id=%s）：%s" % (
+                len(areas), plan.get("main_map"),
+                " / ".join("(%.0f,%.0f)×%d" % a for a in areas[:4])))
+        elif fb:
+            lines.append("  没有目标怪刷新点 → 兜底坐标：%s" % " / ".join(
+                "%s (%.1f,%.1f)" % (f["label"], f["x"], f["y"]) for f in fb[:3]))
+        lines.append("  → 寻路前往最近的区域，%s" % (
+            "到位后自动开始打这个任务" if plan.get("farm_after", True) else "只前往区域、不打怪"))
+        return "\n".join(lines)
     if act == "heal":
         return "脱战回血"
     if act == "stop":
@@ -252,7 +320,7 @@ def execute(plan, log_path=None):
     if act == "stop":
         print("（没有正在运行的动作可停；如 farm.py 在跑请 Ctrl+C）", flush=True)
         return True
-    if act in ("turnin", "findnpc", "goto", "heal"):
+    if act in ("turnin", "findnpc", "goto", "heal", "quest"):
         import questrun
         return questrun.run_plan(plan, log_path=log_path)
     if act == "farm":

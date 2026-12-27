@@ -13,6 +13,7 @@
 坐标 (x, y) 与游戏地图底栏“玩家 x,y”同一坐标系（0~100），可直接用于地图导航。
 """
 import json
+import math
 import os
 import re
 
@@ -31,6 +32,14 @@ _UNIT_DATA = [os.path.join(PF, "db", "units.lua"),
               os.path.join(PFT, "db", "units-turtle.lua")]
 _UNIT_LOC = [os.path.join(PF, "db", "zhCN", "units.lua"),
              os.path.join(PFT, "db", "zhCN", "units-turtle.lua")]
+_ITEM_DATA = [os.path.join(PF, "db", "items.lua"),
+              os.path.join(PFT, "db", "items-turtle.lua")]
+_ITEM_LOC = [os.path.join(PF, "db", "zhCN", "items.lua"),
+             os.path.join(PFT, "db", "zhCN", "items-turtle.lua")]
+_OBJECT_DATA = [os.path.join(PF, "db", "objects.lua"),
+                os.path.join(PFT, "db", "objects-turtle.lua")]
+_OBJECT_LOC = [os.path.join(PF, "db", "zhCN", "objects.lua"),
+               os.path.join(PFT, "db", "zhCN", "objects-turtle.lua")]
 
 _cache = {}
 
@@ -77,6 +86,56 @@ def _block(s, key):
 
 def _unescape(s):
     return s.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _block_any(s, key):
+    """同 _block，但不要求 key 前必须换行（用于块内子表，如 ["U"] = { ... } / ["coords"] = { ... }）"""
+    m = re.search(r'\["%s"\]\s*=\s*\{' % re.escape(str(key)), s)
+    if not m:
+        return None
+    i = s.index("{", m.start())
+    depth = 0
+    j = i
+    in_str = False
+    q = ""
+    while j < len(s):
+        ch = s[j]
+        if in_str:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == q:
+                in_str = False
+        else:
+            if ch in "\"'":
+                in_str = True
+                q = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[i:j + 1]
+        j += 1
+    return None
+
+
+def _id_list(seg):
+    """`{ 12, 34 }` 或 `{ [12] = 100, [34] = 5 }` → [12, 34]（只取 id，不取数值）"""
+    if not seg:
+        return []
+    out = []
+    keyed = re.findall(r"\[(\d+)\]\s*=\s*[\d.]+", seg)
+    if keyed:
+        for n in keyed:
+            if int(n) not in out:
+                out.append(int(n))
+        return out
+    inner = seg[1:-1] if seg.startswith("{") and seg.endswith("}") else seg
+    for n in re.findall(r"\d+", inner):
+        if int(n) not in out:
+            out.append(int(n))
+    return out
 
 
 def _unit_names():
@@ -151,31 +210,111 @@ def unit_coords(uid):
     return out
 
 
-def quest_info(qid):
-    """任务信息：{id, name, mob_ids, mobs:[{id,name,coords:[(x,y,map)]}]}"""
+def quest_objectives(qid):
+    """任务目标：{"units":[怪 id], "items":[物品 id], "objects":[对象 id], "areatriggers":[id]}"""
     qid = int(qid)
-    name = _quest_names().get(qid, "")
-    mob_ids = []
+    cache = _cache.setdefault("quest_obj", {})
+    if qid in cache:
+        return cache[qid]
+    out = {"units": [], "items": [], "objects": [], "areatriggers": []}
     for p in _QUEST_DATA:
         s = _read(p)
         blk = _block(s, qid)
         if not blk:
             continue
-        ob = re.search(r'\["obj"\]\s*=\s*\{', blk)
-        if not ob:
-            continue
-        obj = _block(blk, "obj")
+        obj = _block_any(blk, "obj")
         if not obj:
             continue
-        for m in re.finditer(r'\["U"\]\s*=\s*\{([\d,\s]+)\}', obj):
-            for n in re.findall(r"\d+", m.group(1)):
-                if int(n) not in mob_ids:
-                    mob_ids.append(int(n))
-    mobs = []
-    for mid in mob_ids:
-        coords = [(x, y, mp) for (x, y, mp, _z) in unit_coords(mid)]
-        mobs.append({"id": mid, "name": unit_name(mid), "coords": coords})
-    return {"id": qid, "name": name, "mob_ids": mob_ids, "mobs": mobs}
+        for key, name in (("U", "units"), ("I", "items"), ("O", "objects"), ("A", "areatriggers")):
+            for m in re.finditer(r'\["%s"\]\s*=\s*\{([\d,\s]+)\}' % key, obj):
+                for n in re.findall(r"\d+", m.group(1)):
+                    if int(n) not in out[name]:
+                        out[name].append(int(n))
+    cache[qid] = out
+    return out
+
+
+def quest_mobs(qid, with_item_sources=True):
+    """任务目标怪：击杀目标（obj.U）+ 物品目标（obj.I）的掉落来源怪。
+    返回 [{id, name, coords:[(x,y,map)], via:"kill" / "item:<物品id>"}]"""
+    obj = quest_objectives(qid)
+    mobs, seen = [], set()
+
+    def add(uid, via):
+        uid = int(uid)
+        if uid in seen:
+            return
+        seen.add(uid)
+        mobs.append({"id": uid, "name": unit_name(uid),
+                     "coords": [(x, y, mp) for (x, y, mp, _z) in unit_coords(uid)],
+                     "via": via})
+
+    for uid in obj["units"]:
+        add(uid, "kill")
+    if with_item_sources:
+        for iid in obj["items"]:
+            for uid in item_sources(iid)["units"]:
+                add(uid, "item:%d" % iid)
+    return mobs
+
+
+def quest_info(qid, with_item_sources=True):
+    """任务信息：{id, name, mob_ids, mobs:[{id,name,coords:[(x,y,map)],via}]}
+    with_item_sources=True 时把“物品目标”的掉落怪也算进目标怪（物品收集类任务也能自动打怪 / 找区域）"""
+    qid = int(qid)
+    mobs = quest_mobs(qid, with_item_sources=with_item_sources)
+    return {"id": qid, "name": _quest_names().get(qid, ""),
+            "mob_ids": [m["id"] for m in mobs], "mobs": mobs}
+
+
+def cluster_points(points, radius=4.5):
+    """把刷新坐标按距离聚成区域 → [(cx, cy, 点数), ...]（点数多的在前）"""
+    groups = []
+    for (x, y) in points:
+        for g in groups:
+            if math.hypot(g[0] - x, g[1] - y) <= radius:
+                g[2].append((x, y))
+                break
+        else:
+            groups.append([x, y, [(x, y)]])
+    out = []
+    for g in groups:
+        pts = g[2]
+        out.append((round(sum(p[0] for p in pts) / len(pts), 1),
+                    round(sum(p[1] for p in pts) / len(pts), 1), len(pts)))
+    out.sort(key=lambda t: -t[2])
+    return out
+
+
+def quest_areas(qid, radius=4.5):
+    """任务“要做的地方”：目标怪刷新区域（只取点数最多的地图）+ 没有目标怪时的兜底坐标。
+    返回 {"quest_id","name","mobs","items","main_map","areas":[(cx,cy,点数)],"fallback":[{"label","x","y","map"}]}"""
+    from collections import Counter
+    qid = int(qid)
+    obj = quest_objectives(qid)
+    mobs = quest_mobs(qid)
+    cnt = Counter(mp for m in mobs for (_x, _y, mp) in m["coords"])
+    main_map = cnt.most_common(1)[0][0] if cnt else None
+    points = [(x, y) for m in mobs for (x, y, mp) in m["coords"] if mp == main_map]
+    areas = cluster_points(points, radius)
+    fallback = []
+    for oid in obj["objects"]:
+        nm = object_name(oid) or "#%d" % oid
+        for (x, y, mp, _z) in object_coords(oid):
+            fallback.append({"label": "任务目标对象 %s" % nm, "x": x, "y": y, "map": mp})
+    if not areas and not fallback:
+        for which, label in (("start", "接任务"), ("end", "交任务")):
+            for uid in _npc_refs(qid, which):
+                nm = unit_name(uid) or "#%d" % uid
+                for (x, y, mp, _z) in unit_coords(uid):
+                    fallback.append({"label": "%s NPC %s" % (label, nm), "x": x, "y": y, "map": mp})
+            for oid in _obj_refs(qid, which):
+                nm = object_name(oid) or "#%d" % oid
+                for (x, y, mp, _z) in object_coords(oid):
+                    fallback.append({"label": "%s对象 %s" % (label, nm), "x": x, "y": y, "map": mp})
+    return {"quest_id": qid, "name": _quest_names().get(qid, ""), "mobs": mobs,
+            "items": [{"id": i, "name": item_name(i)} for i in obj["items"]],
+            "main_map": main_map, "areas": areas, "fallback": fallback}
 
 
 def find_mobs(specs):
@@ -196,6 +335,95 @@ def find_mobs(specs):
         seen.add(uid)
         coords = [(x, y, mp) for (x, y, mp, _z) in unit_coords(uid)]
         out.append({"id": uid, "name": unit_name(uid) or sp, "coords": coords})
+    return out
+
+
+# ---------------- 物品 / 对象（物品目标掉落来源、可交互对象坐标） ----------------
+
+def _loc_names(paths, cache_key):
+    if cache_key in _cache:
+        return _cache[cache_key]
+    d = {}
+    for p in paths:
+        s = _read(p)
+        for m in re.finditer(r'\[(\d+)\]\s*=\s*"((?:[^"\\]|\\.)*)"', s):
+            d[int(m.group(1))] = _unescape(m.group(2))
+    _cache[cache_key] = d
+    return d
+
+
+def item_name(iid):
+    return _loc_names(_ITEM_LOC, "item_names").get(int(iid), "")
+
+
+def object_name(oid):
+    return _loc_names(_OBJECT_LOC, "object_names").get(int(oid), "")
+
+
+def item_sources(iid):
+    """物品来源（pfQuest db/items*.lua）：{"units":[掉落怪 id], "objects":[可交互对象 id]}"""
+    iid = int(iid)
+    cache = _cache.setdefault("item_src", {})
+    if iid in cache:
+        return cache[iid]
+    units, objects = [], []
+    for p in _ITEM_DATA:
+        s = _read(p)
+        blk = _block(s, iid)
+        if not blk:
+            continue
+        for uid in _id_list(_block_any(blk, "U")):
+            if uid not in units:
+                units.append(uid)
+        for oid in _id_list(_block_any(blk, "O")):
+            if oid not in objects:
+                objects.append(oid)
+    out = {"units": units, "objects": objects}
+    cache[iid] = out
+    return out
+
+
+def object_coords(oid):
+    """对象（可交互物）坐标 → [(x, y, map_id, zone_id), ...]"""
+    oid = int(oid)
+    cache = _cache.setdefault("object_coords", {})
+    if oid in cache:
+        return cache[oid]
+    out = []
+    for p in _OBJECT_DATA:
+        s = _read(p)
+        blk = _block(s, oid)
+        if not blk:
+            continue
+        sub = _block_any(blk, "coords")
+        if not sub:
+            continue
+        for m in re.finditer(r"\{\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*(\d+)\s*(?:,\s*(\d+)\s*)?\}", sub):
+            out.append((float(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4) or 0)))
+    cache[oid] = out
+    return out
+
+
+def object_info(oid):
+    return {"id": int(oid), "name": object_name(oid),
+            "coords": [(x, y, mp) for (x, y, mp, _z) in object_coords(oid)]}
+
+
+def _obj_refs(qid, which):
+    """任务里 start / end 段的对象 id 列表（["start"]["O"] / ["end"]["O"]）"""
+    out = []
+    for p in _QUEST_DATA:
+        s = _read(p)
+        blk = _block(s, qid)
+        if not blk:
+            continue
+        seg = _block_any(blk, which)
+        if not seg:
+            continue
+        for m in re.finditer(r'\["O"\]\s*=\s*\{([\d,\s]+)\}', seg):
+            for n in re.findall(r"\d+", m.group(1)):
+                if int(n) not in out:
+                    out.append(int(n))
     return out
 
 

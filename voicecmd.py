@@ -3,6 +3,7 @@
 用法:
   python -W ignore voicecmd.py --listen                 # 常驻：等 Alt+C 弹窗
   python -W ignore voicecmd.py "找npc交任务：[杀戮的理由]"   # 命令行直接执行
+  python -W ignore voicecmd.py -c "去做任务 [哈米亚的请求]"  # 前往任务目标区域并自动开打
   python -W ignore voicecmd.py -c "找npc交任务 [讨厌的蝙蝠]" # 同上（-c/--cmd 指定自然语言指令）
   python -W ignore voicecmd.py --listen -c "去 77,58"     # 先执行一条指令，再进入常驻监听
   python -W ignore voicecmd.py --dry "去 77,58"          # 只解析

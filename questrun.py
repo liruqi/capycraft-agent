@@ -1,7 +1,8 @@
-"""执行自然语言命令：找 NPC（按插件坐标 / 地图“?”图标）→ 自动寻路（NumLock 自动奔跑 + 地图坐标 OCR 闭环转向）→ 交互交任务。
+"""执行自然语言命令：找 NPC（按插件坐标 / 地图“?”图标）→ 自动寻路（NumLock 自动奔跑 + 地图坐标 OCR 闭环转向）→ 交互交任务；
+或“去做任务 [任务名]”：查任务目标怪刷新区域 → 寻路过去 → 到位后自动启动 farm.py 打这个任务。
 
 主要入口：
-  run_plan(plan, log_path)    plan 来自 nlcmd.resolve()（action = turnin / findnpc / goto / heal）
+  run_plan(plan, log_path)    plan 来自 nlcmd.resolve()（action = turnin / findnpc / goto / quest）
 
 寻路原理（用户思路）：
   - 打开世界地图，鼠标悬停在地图上让底栏显示“玩家 x,y”；
@@ -1493,11 +1494,11 @@ def close_map_if_open(ch):
 
 
 def run_plan(plan, log_path=None):
-    """执行 turnin / findnpc / goto 计划。返回是否成功走到/完成。"""
+    """执行 turnin / findnpc / goto / quest 计划。返回是否成功走到/完成。"""
     if log_path:
         set_log(log_path)
     act = plan.get("action")
-    if plan.get("error") or act not in ("turnin", "findnpc", "goto"):
+    if plan.get("error") or act not in ("turnin", "findnpc", "goto", "quest"):
         return False
     ch, hwnd = setup_game()
     if not ch:
@@ -1505,6 +1506,8 @@ def run_plan(plan, log_path=None):
     if act == "goto":
         tx, ty = float(plan["x"]), float(plan["y"])
         who = "坐标 (%.1f,%.1f)" % (tx, ty)
+    elif act == "quest":
+        return run_quest(ch, plan)
     else:
         n = plan["npc"]
         tx, ty = float(n["x"]), float(n["y"])
@@ -1514,6 +1517,72 @@ def run_plan(plan, log_path=None):
     if res != "arrived" or act == "goto":
         return res == "arrived"
     return interact_target(ch, hwnd, plan)
+
+
+# ---------------- 去做任务（前往任务目标区域 → 到位后可选自动打怪） ----------------
+
+QUEST_AREA_STOP = 2.5        # 到任务区域中心的判定距离（地图单位）
+
+
+def run_quest(ch, plan):
+    """“去做任务 [任务名]”：选一个任务目标区域（离当前位置最近的）→ 寻路过去 →
+    farm_after=True 时到位后直接启动 farm.py 打这个任务。"""
+    areas = plan.get("areas") or []
+    fallback = plan.get("fallback") or []
+    if not areas and not fallback:
+        log("✗ 任务 [%s] 没有可用的目标区域坐标" % plan.get("quest"))
+        return False
+    pos = None
+    try:
+        pos = read_pos(ch)
+    except Exception as e:  # noqa: BLE001
+        log("  读当前坐标失败（%s）→ 按刷新点数量选区域" % str(e)[:80])
+    target = None
+    if areas:
+        if pos:
+            idx = min(range(len(areas)), key=lambda i: math.hypot(areas[i][0] - pos[0], areas[i][1] - pos[1]))
+        else:
+            idx = 0
+        cx, cy, cnt = areas[idx]
+        target = (float(cx), float(cy))
+        log("任务 [%s]：共 %d 个刷新区域（地图 id=%s），当前位置 %s → 选%s #%d (%.1f,%.1f)，该区域 %d 个刷新点" % (
+            plan.get("quest"), len(areas), plan.get("main_map"), pos or "未知",
+            "最近的" if pos else "刷新点最多的", idx + 1, cx, cy, cnt))
+    else:
+        cand = fallback
+        if pos:
+            f = min(cand, key=lambda c: math.hypot(c["x"] - pos[0], c["y"] - pos[1]))
+        else:
+            f = cand[0]
+        target = (float(f["x"]), float(f["y"]))
+        log("任务 [%s] 没有目标怪刷新点 → 前往%s (%.1f,%.1f)" % (plan.get("quest"), f["label"], f["x"], f["y"]))
+    if pos and math.hypot(target[0] - pos[0], target[1] - pos[1]) > 60:
+        log("⚠ 目标区域离当前位置 %.0f 格，可能不在同一张地图（数据库地图 id=%s）→ 寻路可能不准，"
+            "必要时先手动跑到目标地图再下指令" % (math.hypot(target[0] - pos[0], target[1] - pos[1]),
+                                          plan.get("main_map")))
+    res = nav_to(ch, target[0], target[1], stop=QUEST_AREA_STOP)
+    if res != "arrived":
+        log("✗ 没走到任务区域（%s）" % res)
+        return False
+    if not plan.get("farm_after", True):
+        log("✓ 已到任务区域（只前往模式，不启动打怪）")
+        return True
+    if not plan.get("mobs"):
+        log("✓ 已到任务地点，但这个任务在数据库里没有可打的目标怪 → 不启动自动打怪")
+        return True
+    return start_farm(plan)
+
+
+def start_farm(plan):
+    """到位后启动 farm.py 打这个任务（阻塞，直到 farm.py 退出）。"""
+    import subprocess
+    args = [sys.executable, "-W", "ignore", os.path.join(HERE, "farm.py"), "--quest", str(plan.get("quest"))]
+    log("▶ 已到任务区域，启动自动打怪: %s" % " ".join(args))
+    try:
+        return subprocess.call(args) == 0
+    except KeyboardInterrupt:
+        log("已中断自动打怪")
+        return False
 
 
 # ---------------- 交任务交互（走近后） ----------------
@@ -1531,7 +1600,7 @@ def interact_target(ch, hwnd, plan):
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["goto", "turnin", "findnpc", "qmarks"])
+    ap.add_argument("cmd", choices=["goto", "turnin", "findnpc", "quest", "qmarks"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
@@ -1541,6 +1610,11 @@ if __name__ == "__main__":
     if a.cmd == "turnin":
         import nlcmd
         plan = nlcmd.resolve(nlcmd.parse("找npc交任务：[%s]" % " ".join(a.args)))
+        print(nlcmd.describe(plan))
+        sys.exit(0 if run_plan(plan, a.log) else 1)
+    if a.cmd == "quest":
+        import nlcmd
+        plan = nlcmd.resolve(nlcmd.parse("去做任务 [%s]" % " ".join(a.args)))
         print(nlcmd.describe(plan))
         sys.exit(0 if run_plan(plan, a.log) else 1)
     if a.cmd == "qmarks":
