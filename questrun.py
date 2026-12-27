@@ -8,7 +8,12 @@
   - 按 NumLock 进入自动奔跑（再按一次停止）；地图不用关，奔跑中地图上的坐标照常更新；
   - 每轮截图 → 局部放大底栏 → 小模型 OCR 出玩家坐标；
   - 用前后两次坐标位移算出实际朝向，与“指向目标的方位角”比较，误差 > 8° 就按住 A/D 转向（边跑边转）；
-  - 走不动的连续几轮就跳一下/转身，避免卡地形；到目标 1.6 单位内停跑；
+  - 出发前把地图截图裁出来画 7x8 网格（A-G / 1-8）交给视觉模型规划格子路线：避开高山/峡谷，湖泊水面可通行；
+    路线校验为合法相邻格子序列后，按拐点格中心作为途经点依次走；
+  - 奔跑中每 N 轮关地图截画面问视觉模型（选择题）正前方近处是否被陡坡/大树/岩石挡住 → 有就提前向侧方转 75° 前进一段绕开；
+  - 连续几轮没位移（卡住）→ 关地图截图问模型往 left/right/back 绕 → 转向并前进一段后继续；自动奔跑连卡 2 次则切 W 分段前进；
+  - 奔跑中每隔约 8s 按一次 `H`（人形态加速奔跑，`config.json` 的 `keys.sprint` 可改键）；
+  - 到目标 1.6 单位内停跑；
   - 顺带在地图上找黄色 “?” 任务完成图标，跟插件坐标预测的位置对照。
 """
 import base64
@@ -21,7 +26,7 @@ import sys
 import time
 import urllib.request
 
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 import cfg
 import mapnav as mn
@@ -41,6 +46,7 @@ K_TURN_R = cfg.key("turn_right")
 K_AUTORUN = cfg.key("autorun")
 K_JUMP = cfg.key("jump")
 K_MAP = cfg.key("map")
+K_SPRINT = cfg.key("sprint")          # 人形态加速奔跑（默认 H）
 
 # 地图标定（东瘟疫之地默认“地区”视图，客户区 1234×1019）
 X_A, X_B = 0.0835, -3.95
@@ -365,8 +371,304 @@ def _safety_escape(ch, why="引到怪"):
         pass
 
 
+# ---------------- 视觉避障 / 地图路线规划（qwen3-vl） ----------------
+
+VISION_EVERY = 4                 # 奔跑中每 N 轮主动做一次视觉避障检测
+VISION_MIN_SEC = 9.0             # 两次主动检测至少间隔秒数
+SPRINT_EVERY_SEC = 8.0           # 人形态加速奔跑（按 H）的间隔秒数
+WAYPOINT_STOP = 2.6              # 中间途经点到达判定（单位，可粗一些）
+AVOID_PROMPT_TIME = 140          # 单次视觉模型超时（秒）
+
+FRONT_PROMPT = (
+    "这是《魔兽世界》游戏画面，角色在画面中央偏下、面朝屏幕正前方。"
+    "看画面：角色正前方紧挨着（往前走 1~2 秒内就会碰到）的是什么？从选项里选一个："
+    "A.开阔的平地或道路  B.陡坡或山壁  C.大树干或树根  D.岩石、墙或建筑  E.水面。"
+    "只输出选项字母（A/B/C/D/E）加一句 15 字以内的原因。")
+SIDE_PROMPT = (
+    "这是《魔兽世界》游戏画面，角色在画面中央、面朝屏幕正前方。"
+    "%s应该往哪边绕过去？只输出一个词：left（向左转绕过）或 right（向右转绕过）或 back（后退掉头）。")
+
+
+def _fg():
+    """游戏窗口当前是否在前台（直发按键要求）"""
+    try:
+        return noca.foreground()[0] == noca.FOREGROUND_HWND
+    except Exception:
+        return False
+
+
+def _vl_ask(prompt, im, max_w=640, num_predict=60, timeout=AVOID_PROMPT_TIME):
+    """问视觉模型（缩图 + JPEG + 非思考模式）。返回文本或 None"""
+    try:
+        w, h = im.size
+        if w > max_w:
+            im = im.resize((max_w, max(1, int(h * max_w / w))), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, "JPEG", quality=85)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        payload = {"model": MODEL, "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+                   "stream": False, "think": False,
+                   "options": {"temperature": 0, "num_predict": num_predict}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))["message"]["content"].strip()
+    except Exception as e:
+        log("  [视觉模型] 调用失败: %s" % str(e)[:90])
+        return None
+
+
+def q_tap(ch, key, hold_ms=28):
+    """快速按一下键：游戏窗口在前台时用 keybd_event 直发（毫秒级），否则回退 NOCA。"""
+    if _fg():
+        try:
+            import farm
+            if farm.fast_tap(key, 1, 0, hold_ms):
+                return True
+        except Exception:
+            pass
+    r = ch.key(key)
+    time.sleep(0.4)
+    return bool(r.get("ok"))
+
+
+def q_hold(ch, key, ms):
+    """按住一个键 ms 毫秒：前台直发（毫秒级），否则回退 NOCA。"""
+    if _fg():
+        try:
+            import farm
+            if farm.fast_tap(key, 1, 0, ms):
+                return True
+        except Exception:
+            pass
+    r = ch.hold(key, ms)
+    time.sleep(0.1)
+    return bool(r.get("ok"))
+
+
+def vision_obstacle(im, stuck=False):
+    """问视觉模型：前方是否被挡住、该往哪边绕（选择题比让它直接报坐标可靠）。
+    stuck=True 表示已经走不动被卡住，直接问往哪边绕。
+    返回 {"front": "A".."E"/None, "blocked": bool, "side": "left"/"right"/"back"/None, "reason": str}"""
+    out = {"front": None, "blocked": False, "side": None, "reason": ""}
+    if not stuck:
+        t = _vl_ask(FRONT_PROMPT, im, max_w=640, num_predict=36)
+        if not t:
+            return out
+        out["reason"] = t.replace("\n", " ")[:50]
+        m = re.search(r"[A-E]", t)
+        if m:
+            out["front"] = m.group(0)
+        out["blocked"] = out["front"] in ("B", "C", "D")
+        if not out["blocked"]:
+            return out
+    q = SIDE_PROMPT % ("角色往前走被地形/障碍卡住、走不动了。" if stuck else "角色正前方被挡住了。")
+    t2 = _vl_ask(q, im, max_w=640, num_predict=8)
+    if t2:
+        t2l = t2.lower()
+        for k in ("left", "right", "back"):
+            if k in t2l:
+                out["side"] = k
+                break
+        out["reason"] = (out["reason"] + " | " + t2.replace("\n", " ")[:36]).strip(" |")
+    return out
+
+
+def vision_detour(ch, side):
+    """按模型建议绕障碍：向侧面转约 75°（back=掉头 170°）后前进一段。全部直发按键，毫秒级。"""
+    if side == "back":
+        q_hold(ch, K_TURN_R, 850)
+        time.sleep(0.15)
+        q_hold(ch, K_FORWARD, 1300)
+    elif side == "right":
+        q_hold(ch, K_TURN_R, 380)
+        time.sleep(0.15)
+        q_hold(ch, K_FORWARD, 1400)
+    else:
+        q_hold(ch, K_TURN_L, 380)
+        time.sleep(0.15)
+        q_hold(ch, K_FORWARD, 1400)
+
+
+def game_shot_no_map(ch):
+    """截游戏画面（若世界地图开着、挡住了画面，先直发 M 关掉）。返回 (im, was_open)。"""
+    im = grab()
+    if nv.map_parchment_frac(im) < 0.5:
+        return im, False
+    q_tap(ch, K_MAP)
+    time.sleep(0.7)
+    return grab(), True
+
+
+def reopen_map(ch, tries=4):
+    """重新打开世界地图并悬停（底栏坐标可见）。返回带底栏的截图或 None"""
+    for _ in range(tries):
+        im = grab()
+        if map_visible(im):
+            return im
+        if nv.map_parchment_frac(im) < 0.5:
+            q_tap(ch, K_MAP)
+            time.sleep(1.4)
+        else:
+            hover_map(ch)
+            time.sleep(0.4)
+    im = grab()
+    return im if map_visible(im) else None
+
+
+# 地图格子（让模型按格子选路，比让它直接报坐标可靠）：显示区 x 14..84 → 7 列 A-G，y 2..98 → 8 行 1-8
+CELL_X0, CELL_XS, CELL_NX = 14, 10, 7
+CELL_Y0, CELL_YS, CELL_NY = 2, 12, 8
+CELL_COLS = "ABCDEFG"
+ROUTE_PROMPT = (
+    "这是《魔兽世界》世界地图截图，上面画了青色网格：列标 A-G（从左到右），行标 1-8（从上到下）。"
+    "绿色圈 S 是起点，在 %(sc)s 格（坐标 %(sx)g,%(sy)g）；紫色圈 T 是终点，在 %(tc)s 格（坐标 %(tx)g,%(ty)g）。"
+    "角色不能爬高山、翻山脊、穿峡谷（图中隆起、有山体纹理的深色区域不可通行），可以走平地、道路，湖和浅水可以通行。"
+    "请规划一条从 S 格走到 T 格、避开高山、尽量短的格子路线：每一步只能走到上下左右相邻的格子，不能斜走。"
+    "只输出 JSON 数组（格子名字列表，从 S 格开始、到 T 格结束），例如 [\"A1\",\"B1\",\"B2\"]，不要解释。")
+
+
+def cell_of(x, y):
+    """地图坐标 → 格子名（如 C6）；超出格子范围返回 None"""
+    i = int((x - CELL_X0) // CELL_XS)
+    j = int((y - CELL_Y0) // CELL_YS)
+    if 0 <= i < CELL_NX and 0 <= j < CELL_NY:
+        return CELL_COLS[i] + str(j + 1)
+    return None
+
+
+def cell_center(name):
+    i, j = _cell_ij(name)
+    return CELL_X0 + (i + 0.5) * CELL_XS, CELL_Y0 + (j + 0.5) * CELL_YS
+
+
+def _cell_ij(name):
+    return CELL_COLS.index(name[0]), int(name[1]) - 1
+
+
+def _local_px(x, y):
+    """地图坐标 → 地图裁切图（MAP_AREA）里的像素坐标"""
+    px, py = coord_to_px(x, y)
+    return px - MAP_AREA[0], py - MAP_AREA[1]
+
+
+def draw_cells(im, sx, sy, tx, ty):
+    """在地图 MAP_AREA 裁切图上画 7x8 格子 + 列/行号 + S/T 圈，返回裁切图"""
+    x0, y0, x1, y1 = MAP_AREA
+    crop = im.convert("RGB").crop((x0, y0, min(x1, im.width), min(y1, im.height)))
+    d = ImageDraw.Draw(crop)
+    try:
+        font_big = ImageFont.truetype("arialbd.ttf", 18)
+    except Exception:
+        font_big = ImageFont.load_default()
+    for i in range(CELL_NX + 1):
+        lx, _ = _local_px(CELL_X0 + i * CELL_XS, 0)
+        d.line([(lx, 0), (lx, crop.height)], fill=(0, 255, 255), width=1)
+        if i < CELL_NX:
+            d.text((lx + 3, 1), CELL_COLS[i], fill=(0, 255, 255), font=font_big)
+    for j in range(CELL_NY + 1):
+        _, ly = _local_px(0, CELL_Y0 + j * CELL_YS)
+        d.line([(0, ly), (crop.width, ly)], fill=(0, 255, 255), width=1)
+        if j < CELL_NY:
+            d.text((2, ly + 1), str(j + 1), fill=(0, 255, 255), font=font_big)
+    for name, (cx, cy), col in (("S", (sx, sy), (0, 255, 0)), ("T", (tx, ty), (255, 0, 255))):
+        lx, ly = _local_px(cx, cy)
+        d.ellipse([lx - 7, ly - 7, lx + 7, ly + 7], outline=col, width=3)
+        d.text((lx + 9, ly - 10), name, fill=col, font=font_big)
+    return crop
+
+
+def cells_to_waypoints(cells, sx, sy, tx, ty):
+    """校验模型给的格子序列（起点格→终点格、每步上下左右相邻）→ 拐点坐标列表（含真实终点）；无效返回 None"""
+    if not cells or len(cells) > 30:
+        return None
+    sc, tc = cell_of(sx, sy), cell_of(tx, ty)
+    if not sc or not tc or cells[0] != sc or cells[-1] != tc:
+        return None
+    for a, b in zip(cells, cells[1:]):
+        ia, ib = _cell_ij(a), _cell_ij(b)
+        if abs(ia[0] - ib[0]) + abs(ia[1] - ib[1]) != 1:
+            return None
+    # 只在拐弯处的格子生成途经点（直行经过的格子不绕去格中心）
+    keep = []
+    for i in range(1, len(cells) - 1):
+        a, b, c = _cell_ij(cells[i - 1]), _cell_ij(cells[i]), _cell_ij(cells[i + 1])
+        if (b[0] - a[0], b[1] - a[1]) != (c[0] - b[0], c[1] - b[1]):
+            keep.append(cells[i])
+    wps = [cell_center(c) for c in keep]
+    wps = [p for p in wps if math.hypot(p[0] - sx, p[1] - sy) >= 3.0]
+    wps.append((tx, ty))
+    return wps
+
+
+def plan_route_im(im, sx, sy, tx, ty):
+    """把带格子的地图截图发给视觉模型，规划绕开高山/峡谷的路线。
+    返回 (waypoints, cells)；失败返回 (None, None)"""
+    sc, tc = cell_of(sx, sy), cell_of(tx, ty)
+    if not sc or not tc or sc == tc:
+        return None, None
+    crop = draw_cells(im, sx, sy, tx, ty)
+    t = _vl_ask(ROUTE_PROMPT % {"sc": sc, "tc": tc, "sx": sx, "sy": sy, "tx": tx, "ty": ty},
+                crop, max_w=760, num_predict=80)
+    if not t:
+        return None, None
+    cells = []
+    for c in re.findall(r"[A-G][1-8]", t):
+        if not cells or cells[-1] != c:
+            cells.append(c)
+    wps = cells_to_waypoints(cells, sx, sy, tx, ty)
+    if not wps:
+        log("  [路线规划] 模型输出不是 %s→%s 的相邻格子路线，不采用: %s" % (
+            sc, tc, "→".join(cells[:16]) or t.replace("\n", " ")[:60]))
+        return None, None
+    total = 0.0
+    pts = [(sx, sy)] + wps
+    for a, b in zip(pts, pts[1:]):
+        total += math.hypot(b[0] - a[0], b[1] - a[1])
+    straight = math.hypot(tx - sx, ty - sy)
+    if total > max(straight * 3.2, straight + 30.0):
+        log("  [路线规划] 模型路线绕太远（%.0f 单位，直线 %.0f）→ 不采用" % (total, straight))
+        return None, None
+    return wps, cells
+
+
+def ensure_humanoid(ch):
+    """人形态才能按 H 加速奔跑：寻路前若在猎豹/熊形态，先按形态键变回人形（失败不影响寻路）"""
+    try:
+        im = grab()
+        if nv.map_parchment_frac(im) > 0.5:      # 地图挡住头像框 → 先关掉看形态
+            q_tap(ch, K_MAP)
+            time.sleep(0.7)
+            im = grab()
+        import farm
+        f = farm.form_of(im)
+        if f not in ("cat", "bear"):
+            if f == "humanoid":
+                log("  形态=人形 → 寻路中可按 %s 加速奔跑" % str(K_SPRINT).upper())
+            return
+        keys = cfg.hotkey("form_cat") if f == "cat" else cfg.hotkey("form_bear")
+        ok = False
+        if _fg():
+            try:
+                ok = farm.fast_hotkey(keys)
+            except Exception:
+                ok = False
+        if not ok:
+            ok = bool(ch.hotkey(keys).get("ok"))
+        time.sleep(1.0)
+        f2 = farm.form_of(grab())
+        log("  寻路前切回人形态（%s，%s）→ 形态=%s（人形态可按 %s 加速奔跑）" % (
+            f, "+".join(keys), f2, str(K_SPRINT).upper()))
+    except Exception as e:
+        log("  切人形态检查失败（忽略）: %s" % str(e)[:80])
+
+
 def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
-    """自动寻路到地图坐标 (tx,ty)。返回 "arrived" / "timeout" / "combat" / "error"。"""
+    """自动寻路到地图坐标 (tx,ty)。返回 "arrived" / "timeout" / "combat" / "error"。
+    出发前：若在猎豹/熊形态先切回人形（可按 H 加速奔跑）；
+    开始时先把地图截图+格子网格交给视觉模型规划路线（避开高山/峡谷、水面可走）；
+    奔跑中定期用视觉模型看前方障碍主动绕行；卡住时问模型往哪边绕。"""
+    ensure_humanoid(ch)
     im = map_state(ch)
     if im is None:
         log("✗ 打不开世界地图（战斗中？）")
@@ -395,6 +697,21 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     if dist <= stop:
         return "arrived"
 
+    # --- 主动截图地图 + 让视觉模型规划路线（避开高山/峡谷；湖水可走）---
+    route = None
+    try:
+        wps, cells = plan_route_im(im, x, y, tx, ty)
+        if wps:
+            route = wps
+            log("🗺 地图路线规划（模型看图避高山/峡谷）：%s → 途经点 %s" % (
+                "→".join(cells), " → ".join("(%.0f,%.0f)" % p for p in wps)))
+        else:
+            log("🗺 地图路线没规划出来 → 直接朝目标方向走（路上靠视觉避障/卡住绕行）")
+    except Exception as e:
+        log("🗺 地图路线规划异常: %s → 直接朝目标走" % str(e)[:90])
+    targets = route or [(tx, ty)]
+    ti = 0
+
     mode = _ensure_running(ch, (x, y))
     prev = (x, y)
     prev_t = time.time()
@@ -402,6 +719,10 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
     zero = 0
     bad = 0
     turn_acc = 0.0
+    detour_n = 0
+    stuck_times = 0
+    last_vision_t = 0.0
+    last_sprint_t = 0.0
     t0 = time.time()
     it = 0
     try:
@@ -422,6 +743,9 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                     mode = "autorun"
                 continue
             # --- 取位置 ---
+            ctx, cty = targets[ti]
+            last_wp = (ti == len(targets) - 1)
+            cur_stop = stop if last_wp else WAYPOINT_STOP
             if mode == "hold":
                 r = ch.hold(K_FORWARD, 3500)
                 if not r.get("ok"):
@@ -430,7 +754,9 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
             hp = None
             try:
                 import farm
-                hp = farm.hp_fraction(im)
+                _ui = farm.read_ui(im)
+                if _ui.get("ok"):
+                    hp = _ui.get("hp")      # 读不到/模型失败时为 None（不再当 0% 误判死亡逃跑）
             except Exception:
                 hp = None
             if hp is not None and hp < HP_ABORT:
@@ -462,26 +788,89 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                 zero = 0
             else:
                 zero += 1
-            dist = math.hypot(tx - x, ty - y)
-            wanted = bearing(x, y, tx, ty)
-            log("  [%d] 位置(%d,%d) 距目标%.1f 朝向%s 目标方位%.0f %s" % (
-                it, x, y, dist, ("%.0f°" % heading) if heading is not None else "-", wanted,
-                "(停走%d次)" % zero if zero else ""))
+            dist = math.hypot(ctx - x, cty - y)
+            wanted = bearing(x, y, ctx, cty)
+            log("  [%d] 位置(%d,%d) 距%s%.1f 朝向%s 目标方位%.0f %s%s" % (
+                it, x, y, "目标" if last_wp else "途经点", dist,
+                ("%.0f°" % heading) if heading is not None else "-", wanted,
+                "(停走%d次)" % zero if zero else "",
+                "" if last_wp else " [途经点 %d/%d]" % (ti + 1, len(targets))))
             prev, prev_t = (x, y), now
-            if dist <= stop:
+            if dist <= cur_stop:
+                if not last_wp:
+                    ti += 1
+                    zero = 0
+                    log("  ➜ 到达途经点 %d/%d (%d,%d)，下一段 → (%d,%d)" % (
+                        ti, len(targets), x, y, int(targets[ti][0] + 0.5), int(targets[ti][1] + 0.5)))
+                    continue
                 if mode == "autorun":
                     stop_autorun(ch)
                 log("✓ 到达 (%d,%d) 距目标 %.1f 单位，用时 %.0fs" % (x, y, dist, time.time() - t0))
                 return "arrived"
-            # --- 判断移动状态是否正常 ---
-            if zero >= 3:
-                if mode == "autorun":
-                    log("  连续 %d 轮没位移 → 可能没在跑或卡住：跳一下，必要时切 W 模式" % zero)
-                    ch.key(K_JUMP)
-                if zero >= 5:
-                    log("  → 切到 W 分段前进模式")
+            # --- 卡住（连续没位移）→ 关地图截图，问视觉模型往哪边绕 ---
+            if zero >= 2:
+                if mode == "autorun" and stuck_times >= 2:
+                    log("  NumLock 自动奔跑可能没生效（连卡 %d 次）→ 切到 W 分段前进模式" % stuck_times)
                     mode = "hold"
+                    stuck_times = 0
+                    zero = 0
+                    continue
+                stuck_times += 1
+                log("  连续 %d 轮没位移 → 被障碍卡住：关地图截图，问视觉模型往哪边绕" % zero)
+                im_g, was_open = game_shot_no_map(ch)
+                info = vision_obstacle(im_g, stuck=True)
+                side = info.get("side")
+                if side not in ("left", "right", "back"):
+                    side = "left" if detour_n % 2 == 0 else "right"
+                detour_n += 1
+                log("  🧭 卡住绕行（模型：%s）→ 向%s转并前进一段" % (
+                    info.get("reason") or "未给出方向，左右交替", {"left": "左", "right": "右", "back": "后"}.get(side, side)))
+                if mode == "autorun":
+                    stop_autorun(ch)
+                    time.sleep(0.25)
+                vision_detour(ch, side)
+                heading = None
                 zero = 0
+                if mode == "autorun":
+                    ch.key(K_AUTORUN)
+                    time.sleep(1.2)
+                if was_open:
+                    reopen_map(ch)
+                continue
+            # --- 主动视觉避障：每 N 轮关地图截图问模型，正前方近处有障碍就提前绕 ---
+            if it % VISION_EVERY == 0 and (time.time() - last_vision_t) >= VISION_MIN_SEC:
+                last_vision_t = time.time()
+                im_g, was_open = game_shot_no_map(ch)
+                info = vision_obstacle(im_g, stuck=False)
+                if info.get("blocked"):
+                    side = info.get("side")
+                    if side not in ("left", "right", "back"):
+                        side = "left" if detour_n % 2 == 0 else "right"
+                    detour_n += 1
+                    log("  👁 主动避障：正前方 %s（%s）→ 不等撞上，向%s转并前进一段" % (
+                        info.get("front") or "?", info.get("reason") or "",
+                        {"left": "左", "right": "右", "back": "后"}.get(side, side)))
+                    if mode == "autorun":
+                        stop_autorun(ch)
+                        time.sleep(0.25)
+                    vision_detour(ch, side)
+                    heading = None
+                    zero = 0
+                    if mode == "autorun":
+                        ch.key(K_AUTORUN)
+                        time.sleep(1.2)
+                    if was_open:
+                        reopen_map(ch)
+                    continue
+                log("  👁 主动避障检测：正前方 %s（%s）→ 没挡路，继续" % (
+                    info.get("front") or "?", info.get("reason") or ""))
+                if was_open:
+                    reopen_map(ch)
+            # --- 人形态加速奔跑：周期性按 H 保持加速（不加冷却也要持续按，buff 会过期）---
+            if time.time() - last_sprint_t >= SPRINT_EVERY_SEC:
+                last_sprint_t = time.time()
+                if q_tap(ch, K_SPRINT):
+                    log("  ⚡ 人形态加速奔跑（按 %s）" % str(K_SPRINT).upper())
             # --- 转向 ---
             if heading is not None:
                 err = ang_diff(wanted, heading)
