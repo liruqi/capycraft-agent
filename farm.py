@@ -5,13 +5,15 @@
      Tab 循环最多 6 次都没选到任务怪 → 右转走开一段（不会打周围的杂怪）
   2) 确认目标 → 转身正对目标 → 按 C 拉怪 → 按 1 攻击（间隔 = GCD + 80ms，不按空）
   3) 战斗状态（界面模型后台异步读，主循环只取缓存、绝不等模型）：
-     - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录只认正文区里的
-       红色“受到伤害/被攻击”文字（跳过最左侧 [HH:MM] 蓝色时间戳列；白字的你击中/获得能量/效果消失/
-       目标死亡/普通聊天一律不算），出现红字 = 被攻击 = 战斗中
+     - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
+       战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失/X死亡了”不算；
+       红字可能是“受到伤害”也可能是“离得太远/必须面对目标”报错），所以统一 OCR 解析文字内容：
+       只有“击中/造成伤害”类文字才算战斗；“离得太远”触发主动按住 W 走向目标
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 还没击中过目标且后退未满 3 步 → 同时按 1 + 按 S 后退（最多 3 步）；③ 击中过目标立即停退原地打
      - 还没进战斗时：拉怪/开打前必须先变猎豹（人形按 1 是治疗法术，伤害只剩普通攻击）；变不了猫（法力不足）
-       就等回蓝；名字板偏离中心 → 转身正对；按 1 没伤害 → reengage（转身/靠近/转圈找，够不到就按住 W 靠近）
+       就等回蓝；名字板偏离中心 → 转身正对；战斗记录报“离得太远/超出范围”→ 立刻按住 W 主动走向目标
+       （黄名怪不还手、远处任务怪不会自己过来，只有真在挨打才按 S 后退）；按 1 没伤害 → reengage（转身/靠近/转圈找）
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
   6) 回血：必须已脱战（主要看是否还在持续掉血：最近 2s 没掉血；启动后观察 2s）且 HP < 90% →
@@ -52,7 +54,7 @@ import threading
 import time
 import urllib.request
 
-from PIL import Image, ImageChops
+from PIL import Image
 
 import cfg
 import mapnav as mn
@@ -121,12 +123,14 @@ PULL_GRACE_SEC = 4.0               # 按 C 拉怪后的等待窗口：这段时�
 LOWHP_RUN_TARGET_HP = 0.90         # 自身 HP<30% 且目标 HP>此比例 → NumLock 自动奔跑拉开距离，脱战后再回血
 COMBAT_LOG_REFRESH_SEC = 2.0       # 脱战判定主看“是否还在持续掉血”：最近 2s 内自身掉过血 → 仍在战斗中
 COMBAT_HIT_SEC = 2.0               # 最近 2s 内自己打中过目标 → 仍在战斗中
-COMBAT_LOG_MIN_CHANGED = 120       # 战斗记录区域红色受伤文字掩码变化像素 ≥ 此值才算出现新的被攻击记录
-COMBAT_LOG_TEXT_X0 = 72            # 战斗记录正文起点：跳过最左侧 [HH:MM] 蓝色时间戳列（整列会随滚动上移，与战斗无关）
-COMBAT_LOG_RED_DOM = 45            # 红色文字判定：r 比 max(g,b) 至少高这么多（白字≈0，蓝/绿/紫都不满足）
-COMBAT_LOG_RED_MIN = 110           # 且红通道要够亮（暗红描边/背景不算）
-COMBAT_LOG_RED_GB_RATIO = 0.42     # 且 g、b 都不超过 r 的这个比例（排除金黄/橙色链接/系统提示：其 g≈0.5r；红色受损文字 g/b≈0~0.25r）
-_COMBAT_LOG_GB_ALLOW = [int(v * COMBAT_LOG_RED_GB_RATIO) for v in range(256)]   # r → 允许的最大 g/b（LUT，逐像素查）
+COMBAT_IDLE_RESET_SEC = 4.0        # 这么久没有任何新的掉血/命中/伤害文字 → 清掉“曾进入战斗/曾击中”粘滞标记（避免卡死在按 1/后退）
+APPROACH_STEP_MS = 1200            # 游戏提示“离得太远”时每次主动按住 W 走向目标的时长
+CLOG_CROP_RIGHT = 470              # 战斗记录文字区（左下角）：右边到 x=470
+CLOG_CROP_TOP = 265                # 距窗口底边 265px
+CLOG_CROP_BOTTOM = 140             # 到距底边 140px（避开底部动作条）
+CLOG_POLL_SEC = 0.4                # OCR 一轮约 1.5~2.5s，跑完歇这么久再来
+CLOG_OCR_MIN_SCORE = 0.45          # OCR 置信度低于此的框丢弃
+CLOG_LINE_SIM = 0.62               # 相邻两次 OCR 同一行的相似度阈值（容忍少量识别误差）
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
@@ -151,50 +155,227 @@ def desk(x, y):
     return int(VX + x), int(VY + y)
 
 
-def combat_log_mask(im):
-    """左下角聊天/战斗记录正文区里的红色“受到伤害/被攻击”文字掩码（按窗口高度自适应，避开底部动作条）。
-    只有被攻击（掉血）时战斗记录才会出现红色伤害文字，才算战斗依据：
-    - 跳过最左侧 [HH:MM] 蓝色时间戳列：时间戳每行都有、随滚动/换分钟必位移，与是否战斗无关（怪死后
-      “死亡/你击中/获得能量/效果消失”等白字滚动上移时，以前时间戳列变化会被误判成“战斗记录刷新”）；
-    - 只取红色文字（r 明显高于 g/b，且 g/b 够低）：白字（你击中/获得能量/效果消失/死亡提示/普通聊天）、
-      蓝字、绿字、紫字、金黄/橙色（系统提示、装备链接）一律不算，不能作为战斗判断依据。"""
+# ---------------- 战斗记录文字解析（OCR） ----------------
+# 战斗记录/聊天框左下角同时混着多种信息，仅靠颜色无法区分（白字既有“你击中X造成163点伤害”也有
+# “获得10点能量/效果消失/X死亡了”；红字既有“受到伤害”也有“你离得太远了/必须面对目标”报错），
+# 所以用本地轻量 OCR（RapidOCR，纯 CPU，依赖装在项目 .pydeps/ 下，见 README）识别文字内容，后台线程持续跑、
+# 主循环只取事件队列绝不阻塞。分类见 classify_log_line：
+#   hurt    怪物击中你（受到伤害）  → 被攻击 = 战斗中
+#   hit     你击中怪物造成伤害       → 自己输出 = 战斗中
+#   too_far 你离得太远了/超出范围    → 不是战斗！说明正对目标但太远 → 主动按住 W 走向目标
+#   facing  必须面对目标             → 不是战斗，转身正对目标
+#   noise   获得能量/效果消失/死亡提示/聊天等 → 忽略，不能作为战斗依据
+_PYDEPS = os.path.join(HERE, ".pydeps")
+_CLOG_OCR = None
+_CLOG_OCR_READY = False
+_CLOG_LOCK = threading.Lock()
+_CLOG_EVENTS = []              # [(ts, kind, line)] 待主循环处理的事件
+_CLOG_LINES = []               # 最近一次 OCR 到的行（调试用）
+_CLOG_STOP = False
+_CLOG_STARTED = False
+_CLOG_THREAD = None
+_CLOG_LOG = None
+
+_CLOG_TOO_FAR_PAT = re.compile(r"太远|超出.{0,4}范围|不在视野|够不着|无法攻击|超出距离|攻击距离")
+_CLOG_FACING_PAT = re.compile(r"面对目标|背对目标|朝向不对|不在你的?前方")
+_CLOG_HURT_PAT = re.compile(r"(击中|攻击|打击|重击|碾压|命中)你|对你造成|你受到|你承受|你被.{0,8}(击中|攻击|打击|伤害)")
+_CLOG_HIT_PAT = re.compile(r"造成.{0,8}伤害|你击中|你攻击|你打中|你的.{0,16}击中")
+_CLOG_DEATH_PAT = re.compile(r"死亡了|已经死亡|被击杀|死掉了")
+_CLOG_NOISE_PAT = re.compile(r"获得|能量|法力|怒气|消失|复活")
+
+
+def _clog_normalize(s):
+    return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", s or "")
+
+
+def classify_log_line(s):
+    """战斗记录一行文字 → hurt / hit / too_far / facing / death / noise（判定顺序：报错→挨打→输出→死亡→噪音）"""
+    t = _clog_normalize(s)
+    if not t:
+        return "noise"
+    if _CLOG_TOO_FAR_PAT.search(t):
+        return "too_far"
+    if _CLOG_FACING_PAT.search(t):
+        return "facing"
+    if _CLOG_HURT_PAT.search(t):
+        return "hurt"
+    if _CLOG_HIT_PAT.search(t) or ("击中" in t and "伤害" in t):
+        return "hit"
+    if _CLOG_DEATH_PAT.search(t):
+        return "death"
+    if _CLOG_NOISE_PAT.search(t):
+        return "noise"
+    return "noise"
+
+
+def _clog_sim(a, b):
+    na, nb = _clog_normalize(a), _clog_normalize(b)
+    if na == nb:
+        return 1.0
+    if not na or not nb:
+        return 0.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def clog_new_lines(prev, cur):
+    """cur 相对 prev 新出现的行：聊天记录向上滚动（旧行上移、新行加在末尾），按相似度对齐前后两帧。
+    prev=None 表示首帧（只建立基线，不报事件）。"""
+    if not cur or prev is None:
+        return []
+    if not prev:
+        return list(cur)
+    maxk = min(len(prev), len(cur), 12)
+    for k in range(maxk, 0, -1):
+        if all(_clog_sim(prev[len(prev) - k + i], cur[i]) >= CLOG_LINE_SIM for i in range(k)):
+            return cur[k:]
+    # 对不齐（OCR 抖动/一次滚了多行）：取 cur 中在 prev 里找不到相似行的
+    return [ln for ln in cur if max((_clog_sim(ln, p) for p in prev), default=0.0) < CLOG_LINE_SIM]
+
+
+def _clog_engine():
+    global _CLOG_OCR, _CLOG_OCR_READY
+    if _CLOG_OCR_READY:
+        return _CLOG_OCR
+    _CLOG_OCR_READY = True
+    try:
+        if os.path.isdir(_PYDEPS) and _PYDEPS not in sys.path:
+            sys.path.append(_PYDEPS)        # 追加到末尾：缺的 cv2/shapely/pyclipper/rapidocr 从 .pydeps 补，已有包仍用系统的
+        from rapidocr_onnxruntime import RapidOCR
+        _CLOG_OCR = RapidOCR()
+        log("  战斗记录文字解析就绪：RapidOCR（识别“你击中X造成N点伤害/受到伤害/离得太远”等文字）", _CLOG_LOG)
+    except Exception as e:
+        _CLOG_OCR = None
+        log("  ! 战斗记录文字识别不可用（缺 rapidocr_onnxruntime，见 README「安装 Python 依赖」）→ "
+            "只用自身掉血/目标掉血判断战斗: %s" % str(e)[:80], _CLOG_LOG)
+    return _CLOG_OCR
+
+
+def _clog_ocr_lines(im):
+    """OCR 左下角战斗记录文字区 → 按行分组的文字列表（从上到下）；不可用/失败返回 None。"""
+    eng = _clog_engine()
+    if eng is None:
+        return None
     try:
         w, h = im.size
-        x0, x1 = COMBAT_LOG_TEXT_X0, min(w, 420)
-        y0, y1 = max(0, h - 280), max(1, h - 150)
-        if x1 - x0 < 40 or y1 - y0 < 20:
+        x0, x1 = 0, min(w, CLOG_CROP_RIGHT)
+        y0, y1 = max(0, h - CLOG_CROP_TOP), max(1, h - CLOG_CROP_BOTTOM)
+        if x1 - x0 < 80 or y1 - y0 < 20:
             return None
-        r, g, b = im.convert("RGB").crop((x0, y0, x1, y1)).split()
-        gb = ImageChops.lighter(g, b)                              # max(g, b)
-        dom = ImageChops.subtract(r, gb)                           # 红通道领先量：白/灰≈0
-        is_red = dom.point(lambda v: 255 if v >= COMBAT_LOG_RED_DOM else 0)
-        # 按通道比例卡“纯红/深红”：金橙/土黄文字（r 高但 g≈0.5r，混色后变小仍同比例）g、b 都超过 0.42r → 排除
-        allow = r.point(_COMBAT_LOG_GB_ALLOW)                      # 允许的最大 g/b
-        ok_g = ImageChops.subtract(allow, g, 1.0, 1).point(lambda v: 255 if v > 0 else 0)
-        ok_b = ImageChops.subtract(allow, b, 1.0, 1).point(lambda v: 255 if v > 0 else 0)
-        bright = r.point(lambda v: 255 if v >= COMBAT_LOG_RED_MIN else 0)
-        return ImageChops.multiply(ImageChops.multiply(is_red, ImageChops.multiply(ok_g, ok_b)), bright)
+        crop = im.convert("RGB").crop((x0, y0, x1, y1))
+        import numpy as np
+        arr = np.ascontiguousarray(np.asarray(crop)[:, :, ::-1])   # RGB → BGR（cv2 约定）
+        res, _ = eng(arr)
+        if not res:
+            return []
+        items = []
+        for it in res:
+            try:
+                bb, txt, sc = it[0], str(it[1] or "").strip(), float(it[2])
+            except Exception:
+                continue
+            if not txt or sc < CLOG_OCR_MIN_SCORE:
+                continue
+            try:
+                xs = [float(p[0]) for p in bb]
+                ys = [float(p[1]) for p in bb]
+            except Exception:
+                continue
+            items.append((min(xs), (min(ys) + max(ys)) / 2.0, max(ys) - min(ys), txt))
+        if not items:
+            return []
+        items.sort(key=lambda d: (d[1], d[0]))
+        hs = sorted(d[2] for d in items)
+        tol = max(6.0, 0.55 * hs[len(hs) // 2])      # 同一行多个文字框：垂直中心差在半个行高内合并
+        rows = []
+        for x, yc, hh, txt in items:
+            for r in rows:
+                if abs(yc - r[0]) <= tol:
+                    r[1].append((x, txt))
+                    break
+            else:
+                rows.append([yc, [(x, txt)]])
+        rows.sort(key=lambda r: r[0])
+        return [" ".join(t for _, t in sorted(r[1])) for r in rows]
     except Exception:
         return None
 
 
-def combat_log_changed(prev, cur, min_px=COMBAT_LOG_MIN_CHANGED):
-    """对比前后两帧战斗记录文字掩码，变化像素数达到阈值 → 记录刷新了"""
-    if prev is None or cur is None or prev.size != cur.size:
-        return False
-    try:
-        return ImageChops.difference(prev, cur).histogram()[255] >= min_px
-    except Exception:
-        return False
+def clog_events_for(prev, lines):
+    """一次 OCR 结果 → 本次要上报的事件 [(kind, line)]：
+    - 只看新出现的行（clog_new_lines），提取 hurt/hit/too_far/facing；
+    - “离得太远/必须面对目标”报错重复按 1 会反复出现同一行（底部文字一直不变，按行 diff 看不出来）：
+      只要底部最新一行仍是这类报错，每轮 OCR 都再报一次（主循环限频走向目标/转身），否则走一步就断。"""
+    if prev is None:
+        return []              # 首帧只建立基线，不把窗口里原本就有的旧文字当成新事件
+    events = []
+    for ln in clog_new_lines(prev, lines):
+        k = classify_log_line(ln)
+        if k in ("hurt", "hit", "too_far", "facing"):
+            events.append((k, ln))
+    if lines:
+        k_bottom = classify_log_line(lines[-1])
+        if k_bottom in ("too_far", "facing") and not any(k == k_bottom for k, _ in events):
+            events.append((k_bottom, lines[-1]))
+    return events
+
+
+def _clog_bg_loop():
+    global _CLOG_LINES
+    prev = None
+    while not _CLOG_STOP:
+        try:
+            if pausectl.is_paused():
+                time.sleep(0.3)
+                continue
+            if HWND is not None and noca.foreground()[0] != HWND:
+                time.sleep(0.25)          # 游戏不在前台（输入框/切窗口）不截屏
+                continue
+            lines = _clog_ocr_lines(mn.grab())
+            if lines is None:
+                time.sleep(1.0)
+                continue
+            events = clog_events_for(prev, lines)
+            ts = time.time()
+            with _CLOG_LOCK:
+                _CLOG_LINES = list(lines)
+                for k, ln in events:
+                    _CLOG_EVENTS.append((ts, k, ln))
+            prev = lines
+        except Exception:
+            time.sleep(0.5)
+        time.sleep(CLOG_POLL_SEC)
+
+
+def clog_start(lp=None):
+    global _CLOG_STOP, _CLOG_STARTED, _CLOG_THREAD, _CLOG_LOG
+    _CLOG_LOG = lp
+    _CLOG_STOP = False
+    if _CLOG_STARTED and _CLOG_THREAD is not None and _CLOG_THREAD.is_alive():
+        return
+    _CLOG_STARTED = True
+    _CLOG_THREAD = threading.Thread(target=_clog_bg_loop, name="clog-ocr", daemon=True)
+    _CLOG_THREAD.start()
+
+
+def clog_stop():
+    global _CLOG_STOP
+    _CLOG_STOP = True
+
+
+def clog_drain():
+    """取出并清空自上次调用以来的战斗记录文字事件 [(ts, kind, line), ...]"""
+    with _CLOG_LOCK:
+        evs = list(_CLOG_EVENTS)
+        _CLOG_EVENTS.clear()
+    return evs
 
 
 def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
     """是否仍在战斗中（脱战判定主看“是否还在持续掉血”，而不是等血量回满）：
     - 自身最近 COMBAT_LOG_REFRESH_SEC(2s) 内还在掉血（last_hurt_ts）→ 仍在挨打 = 战斗中（主依据）；
     - 最近 2s 内自己还打中过目标（last_hit_ts）→ 仍在输出 = 战斗中；
-    - 战斗记录出现红色“受到伤害/被攻击”文字刷新（last_log_ts）→ 被攻击 = 战斗中；
-      时间戳（蓝字）、白字（你击中/获得能量/效果消失/死亡提示/普通聊天）及非红文字在 combat_log_mask
-      就已过滤，不会刷新 last_log_ts（怪死后的“地穴阔步者死亡了/获得能量/效果消失”都不算战斗信息）。
+    - 战斗记录文字解析出“造成伤害”类文字（last_log_ts：怪物击中你 / 你击中怪物造成伤害）→ 战斗中；
+      “获得能量/效果消失/X死亡了/离得太远/面对目标报错/聊天”已按文字内容过滤，不会刷新 last_log_ts。
     HP 停止下降 2s 即视为脱战，不看血满不满。"""
     if last_hurt_ts > 0.0 and (now - last_hurt_ts) < COMBAT_LOG_REFRESH_SEC:
         return True
@@ -1196,33 +1377,28 @@ def ensure_cat_ready(ch, lp, tries=2):
 def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
     """回血：变人形 → F1 选自己 → 人形态按 1（治疗法术）→ 等读条/生效 → 看血量；
     直到 HP≥target、或持续没效果/被攻击打断 → Esc 清目标 → 变回猎豹。返回是否达到目标血量。
-    读条期间持续检测左下角红色受伤文字/自身血量下降：一旦被攻击立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。"""
+    读条期间持续检测战斗记录文字里的“受到伤害”事件/自身血量下降：一旦被攻击立即中断，记 HEAL_INTERRUPT_TS 并马上变回猎豹。"""
     global HEAL_INTERRUPT_TS
     im = mn.grab()
-    prev_m = combat_log_mask(im)
 
-    def log_refreshed():
-        nonlocal prev_m
-        cur = combat_log_mask(mn.grab())
-        chg = combat_log_changed(prev_m, cur)
-        if cur is not None:
-            prev_m = cur
-        return chg
+    def attacked():
+        # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡/离得太远等不算）
+        return any(k == "hurt" for _, k, _ in clog_drain())
 
     hp0 = hp_fraction(im, lp, force=True)
     log("  回血：当前血量 %.0f%%（形态=%s）→ 变人形、选自己、按 %s 回血" % (hp0 * 100, form_of(im), K_HUMAN_HEAL), lp)
-    if log_refreshed():
+    if attacked():
         HEAL_INTERRUPT_TS = time.time()
-        log("  ! 回血前战斗记录出现红色受伤文字（正在战斗/挨打）→ 不变人形，立即反击", lp)
+        log("  ! 回血前战斗记录出现受到伤害文字（正在战斗/挨打）→ 不变人形，立即反击", lp)
         return False
     if ensure_form(ch, lp, "humanoid") != "humanoid":
         log("  ! 变人形失败 → 本次不回血", lp)
         return False
     interrupted = False
-    if log_refreshed():
+    if attacked():
         interrupted = True
         HEAL_INTERRUPT_TS = time.time()
-        log("  ! 回血期间战斗记录出现红色受伤文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+        log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
     if not interrupted:
         ensure_fg(15, lp)
         r = ch.key(K_SELF)                      # 选自己
@@ -1243,10 +1419,10 @@ def heal_self(ch, lp, target=HEAL_HP, max_rounds=6):
         t_wait = time.time()
         while time.time() - t_wait < 3.7:
             time.sleep(0.2)
-            if log_refreshed():
+            if attacked():
                 interrupted = True
                 HEAL_INTERRUPT_TS = time.time()
-                log("  ! 回血期间战斗记录出现红色受伤文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
+                log("  ! 回血期间战斗记录出现受到伤害文字（遭到攻击）→ 立即中断回血、变回猎豹反击", lp)
                 break
             hp_c = _UI_LAST.get("hp") if _UI_BG_STARTED else None   # 后台线程缓存的新血量：读条期间掉血也是被攻击
             if hp_c is not None and 0.02 < hp_c < hp0 - 0.03:
@@ -1772,6 +1948,7 @@ def main():
     except Exception as e:
         log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
     ui_reader_start(lp)
+    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/太远/面向事件）
 
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
@@ -1826,9 +2003,12 @@ def main():
     prev_hp = None         # 上一轮自身血量（检测掉血=正在被攻击）
     last_hurt_ts = 0.0     # 最近一次自身掉血时间
     last_hurt_log = 0.0
-    prev_log_mask = None   # 上一帧左下角战斗记录红色受伤文字掩码（出现红字=被攻击=仍在战斗）
-    last_log_ts = 0.0      # 最近一次发现红色受伤文字（被攻击记录）的时间
-    last_log_log = 0.0     # 上次输出“红色受伤文字”日志的时间
+    last_log_ts = 0.0      # 最近一次从战斗记录文字解析出“造成伤害”类文字（怪物击中你/你击中怪物）的时间
+    last_log_log = 0.0     # 上次输出“战斗记录文字”日志的时间
+    last_too_far_ts = 0.0  # 最近一次战斗记录出现“离得太远/超出范围”报错的时间（→ 按住 W 走向目标）
+    last_facing_ts = 0.0   # 最近一次战斗记录出现“必须面对目标”报错的时间（→ 转身正对）
+    last_approach_ts = 0.0 # 上次执行“走向目标/转身面对”的时间（限频，避免连续动作）
+    approach_streak = 0    # 连续“离得太远→主动走向目标”的次数（多次仍太远 → 可能被地形挡住，暂停自动靠近）
     fight_t0 = 0.0         # 首次打中目标（目标掉血）的时间；“打不过”计时从真正造成伤害开始
     fight_hp0 = None       # 首次打中目标时的自身血量
     fight_thp0 = None      # 首次打中目标时的目标血量
@@ -1877,15 +2057,38 @@ def main():
             continue
 
         now = time.time()
-        # 先做便宜的像素信号（左下角战斗记录）：只认红色“受到伤害/被攻击”文字，白字/时间戳不算
-        cur_mask = combat_log_mask(im)
-        if combat_log_changed(prev_log_mask, cur_mask):
-            last_log_ts = now
-            if now - last_log_log > 6.0:
-                log("  ! 战斗记录出现红色受伤文字（被攻击）→ 仍在战斗中", lp)
-                last_log_log = now
-        if cur_mask is not None:
-            prev_log_mask = cur_mask
+        # 战斗记录文字事件（后台 OCR 线程逐行识别并按文字内容分类，见 classify_log_line）：
+        #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
+        #   红字“你离得太远了/必须面对目标”也不算战斗，分别触发走向目标/转身）。
+        for _ts_ev, kind, ln in clog_drain():
+            if kind == "hurt":
+                last_hurt_ts = max(last_hurt_ts, now)
+                last_log_ts = max(last_log_ts, now)
+                engaged = True
+                if now - last_hurt_log > 4.0:
+                    last_hurt_log = now
+                    log("  ! 战斗记录：受到伤害（%s）→ 被攻击，战斗中" % ln[:36], lp)
+            elif kind == "hit":
+                was_hit = hit_ok
+                hit_ok = True
+                engaged = True
+                approach_streak = 0
+                last_our_hit_ts = max(last_our_hit_ts, now)
+                last_log_ts = max(last_log_ts, now)
+                last_drop_ts = max(last_drop_ts, now)
+                if (not was_hit) or (now - last_log_log > 10.0):
+                    last_log_log = now
+                    log("  ✓ 战斗记录：你击中目标（%s）→ 已在输出" % ln[:36], lp)
+            elif kind == "too_far":
+                last_too_far_ts = now
+                if now - last_log_log > 6.0:
+                    last_log_log = now
+                    log("  ! 战斗记录：离得太远（%s）→ 主动走向目标" % ln[:36], lp)
+            elif kind == "facing":
+                last_facing_ts = now
+                if now - last_log_log > 6.0:
+                    last_log_log = now
+                    log("  ! 战斗记录：需要面对目标（%s）→ 转身正对" % ln[:36], lp)
 
         # 界面信息（血量/目标框）只读后台线程持续刷新的模型缓存 —— 绝不阻塞主循环、不等模型返回。
         # 自身掉血 / 目标掉血（自己打中）都根据缓存的变化更新战斗信号。
@@ -1919,16 +2122,70 @@ def main():
                     fight_hp0 = hp if hp > 0.02 else (prev_hp if prev_hp and prev_hp > 0.02 else 1.0)
                     fight_thp0 = t_hp_ui
 
-        in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标/战斗记录红色受伤文字（均为被攻击/输出证据）
+        # 连续 COMBAT_IDLE_RESET_SEC 没有任何新的战斗证据（自身掉血/打中目标/战斗记录伤害文字）→ 清掉
+        # “曾进入战斗/曾击中”的粘滞标记，避免目标在射程外（或黄名怪不还手）时被永远锁在战斗状态里
+        # 一直按 1/按 S 后退却打不到。
+        _ev_last = max(last_hurt_ts, last_our_hit_ts, last_log_ts)
+        if (engaged or hit_ok) and (_ev_last <= 0.0 or (now - _ev_last) > COMBAT_IDLE_RESET_SEC):
+            engaged = False
+            hit_ok = False
+
+        in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标/战斗记录伤害文字
         # 脱战是否稳定：只看自身最近是否还在持续掉血（2s 内没再掉血 = 脱战/安全），不看血量满没满
         stable = (last_hurt_ts <= 0.0) or (now - last_hurt_ts >= HEAL_STABLE_SEC)
         in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
+        hurt_recent = (last_hurt_ts > 0.0) and (now - last_hurt_ts < 3.0)   # 最近 3s 真的在挨打（才需要边打边退）
         # 已进入战斗（自己掉血 / 打中目标 / 已命中过）→ 之后严禁任何转向动作（转身正对/转身找目标/转圈）：
         # 朝向一律靠按 S 后退调整（已在边按 1 边退）。只选到目标 / 按 C 拉怪 / 怪还在远处走过来时不算战斗，
         # 此时允许转身正对并按住 W 接近目标（否则会一直原地“太远”甚至按 S 越退越远）。
         combat_lock = bool(in_fight_now)
         bars = nv.find_enemy_bars(im)
         bar = nearest_bar(bars, last_bar) or (bars[0] if bars else None)
+
+        # 游戏报错“你离得太远了/超出范围”（按 1/C 时目标在射程外，黄名怪/远处任务怪不会自己走过来）：
+        # 说明朝向没问题、只差距离 → 立刻按住 W 主动走向目标，绝不按 S 后退（越退越远）。
+        if alive and last_too_far_ts > 0.0 and (now - last_too_far_ts) < 3.0 \
+                and (now - last_approach_ts) > 0.8 \
+                and (last_our_hit_ts <= 0.0 or (now - last_our_hit_ts) > 3.0):
+            last_approach_ts = now
+            last_too_far_ts = 0.0          # 处理掉本次报错；还在射程外会再次报错再来走
+            if approach_streak >= 8:
+                approach_streak = 0
+                log("  ! 连续走向目标多次仍报“离得太远”（可能被地形/墙挡住）→ 暂停自动靠近，交给正常靠近/转向", lp)
+            else:
+                approach_streak += 1
+                ms = APPROACH_STEP_MS
+                ok_step = False
+                if fast_ready(lp, wait=5) and fast_hold(K_FORWARD, ms):
+                    ok_step = True
+                else:
+                    r = ch.hold(K_FORWARD, ms)
+                    ok_step = bool(r.get("ok"))
+                    if not ok_step:
+                        fail_note(ch, r, lp, "走向目标：按 W ")
+                if ok_step:
+                    log("  ! 离得太远 → 主动按住 W 走向目标（%dms，目标HP %d%%，第 %d 步）" % (
+                        ms, (t_hp_ui or 0.0) * 100, approach_streak), lp)
+                    time.sleep(0.15)
+                    continue
+
+        # 游戏报错“必须面对目标”：目标在侧面/背后 → 转身正对（有名字板用名字板；没有就原地转约 180°）。
+        if alive and last_facing_ts > 0.0 and (now - last_facing_ts) < 3.0 \
+                and (now - last_approach_ts) > 0.8:
+            last_facing_ts = 0.0
+            last_approach_ts = now
+            nb_f = (nearest_bar(bars, last_bar) if last_bar else None) or (bars[0] if bars else None)
+            if nb_f is not None:
+                nb2 = face_bar(ch, lp, nb_f)
+                if nb2 is not None:
+                    last_bar = (nb2[0], nb2[1])
+                log("  ! 需要面对目标 → 转身正对（名字板 x %d → %s）" % (
+                    nb_f[0], ("%d" % nb2[0]) if nb2 is not None else "?"), lp)
+            else:
+                _turn_hold(ch, lp, K_TURN_R, 850, "转身面对目标")
+                log("  ! 需要面对目标（画面里没名字板）→ 原地转身约 180°", lp)
+            time.sleep(0.15)
+            continue
 
         # 低血量且目标几乎满血（>90%）：硬拼不划算 → 按 NumLock 保持奔跑拉开距离，脱战后回血。
         # 其余低血量情况（目标已掉血 ≤90%）一律优先把当前目标打完 —— 战斗中只考虑“打”或“跑”，不中途分心
@@ -1974,7 +2231,14 @@ def main():
         #   ② 还没击中过目标，且后退未满 3 步 → 按 S 后退一步（怪会追到正面）
         #   ③ 紧接着连按 1 攻击（按 GCD+80ms 的间隔，不按空）
         # 脱战确认前（任何战斗信号存在）绝不变回人形、绝不进入回血。
-        fast_fight = bool(in_fight_now)
+        # 快反只用于“刚确认到真实战斗信号（掉血/伤害文字）且还没击中过目标”的瞬间反打：
+        # 已击中过目标（hit_ok）交给正常循环按批输出并核对目标血量；信号超过 2.5s 就退出快反回正常循环
+        # （走 reengage/走向目标），不再站在射程外死按 1+S 无限循环。
+        fast_fight = bool(in_fight_now) and (not hit_ok)
+        if fast_fight:
+            _sig = max(last_hurt_ts, last_our_hit_ts, last_log_ts)
+            if _sig <= 0.0 or (now - _sig) > 2.5:
+                fast_fight = False
         if fast_fight and (not alive) and (not was_fighting) and (not engaged) and (not hit_ok) \
                 and last_hurt_ts <= last_death_ts:
             # 刚打死目标、当前也没有选中的活目标：刚死那只怪的掉血记录已过期；除非脱战后又被新怪打掉血
@@ -1986,10 +2250,9 @@ def main():
         if fast_fight:
             if now - last_fast_log > 15.0:
                 last_fast_log = now
-                log("  ! 检测到战斗状态 → 立即变猎豹 + 按 1 反击，同时按 S 后退（最多 %d 步，不等模型）" % COMBAT_BACK_MAX, lp)
+                log("  ! 检测到战斗状态 → 立即变猎豹 + 按 1 反击（最近在挨打才按 S 后退，最多 %d 步，不等模型）" % COMBAT_BACK_MAX, lp)
             if alive:
-                engaged = True
-            was_fighting = True
+                was_fighting = True     # 有活目标才记“在打”（死亡确认/拾取用）；engaged 只由真实战斗信号设置
             transformed = False
             f_now = form_of(im)
             if f_now in ("humanoid", "bear") and now - last_form_try > 6.0:
@@ -2041,7 +2304,8 @@ def main():
             wait_g = last_attack_ts + ATTACK_INTERVAL / 1000.0 - time.time()
             if wait_g > 0.01:
                 time.sleep(min(wait_g, 2.0))
-            do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX
+            do_back = (not hit_ok) and back_steps < COMBAT_BACK_MAX and hurt_recent \
+                and (now - last_too_far_ts) > 2.0      # 只有真的在挨打才边打边退；太远/黄名怪不还手时绝不后退
             presses += 1
             last_attack_ts = time.time()
             # 直接键鼠事件：按 1 攻击 +（未命中且未满 3 步时）同时按住 S 后退 COMBAT_BACK_MS
@@ -2069,7 +2333,7 @@ def main():
             time.sleep(0.2)
             continue
 
-        # 回血触发：必须确认已脱战（没有任何战斗信号、最近 2s 没掉血/没打中、最近 2s 战斗记录没出现红色受伤文字、
+        # 回血触发：必须确认已脱战（没有任何战斗信号、最近 2s 没掉血/没打中、最近 2s 战斗记录没出现伤害文字、
         # 启动后至少观察 2s、没在打怪、不在拉怪等待窗口）。脱战前绝不切人形回血。
         if heal_hp > 0 and hp > 0.02 and hp < heal_hp and (not was_fighting) and (not in_combat) \
                 and (not in_fight_now) and (not engaged) and (not hit_ok) and stable \
@@ -2137,6 +2401,7 @@ def main():
             presses = 0
             hit_presses = 0
             approach_n = 0
+            approach_streak = 0
             fix_n = 0
             face_streak = 0
             engaged = False
@@ -2276,7 +2541,8 @@ def main():
             # 战斗中、还没打中过目标 → 不左右转：先按 S 后退（让怪追到角色正面），再边打边退；
             # 最多退 COMBAT_BACK_MAX 步；每隔一轮用左键拖拽调整镜头视角（视野被遮挡时换角度）
             backpedal = combat_lock and (not hit_ok) and (back_steps < COMBAT_BACK_MAX) \
-                and (not fresh_pull) and (not pull_grace) and (not just_formed)   # 刚拉怪/刚变身/等待期间先直接按 1，不后退
+                and (not fresh_pull) and (not pull_grace) and (not just_formed) \
+                and hurt_recent and (now - last_too_far_ts) > 2.0   # 刚拉怪/刚变身/没在挨打（太远）时只按 1，不后退
             if backpedal:
                 if fast_ready(lp, wait=0) and fast_tap(K_BACKWARD, 1, 0, COMBAT_BACK_MS):
                     back_steps += 1
@@ -2298,15 +2564,6 @@ def main():
             last_attack_ts = time.time()
             time.sleep(0.25)               # 等画面刷新（最后一下按完到渲染完成）
             im2 = mn.grab()
-            # 攻击批次前后对比战斗记录：批次期间出现红色受伤文字 → 被攻击，仍在战斗（及时更新，避免长按期间漏判）
-            m2 = combat_log_mask(im2)
-            if combat_log_changed(prev_log_mask, m2):
-                last_log_ts = time.time()
-                if time.time() - last_log_log > 6.0:
-                    log("  ! 战斗记录出现红色受伤文字（被攻击）→ 仍在战斗中", lp)
-                    last_log_log = time.time()
-            if m2 is not None:
-                prev_log_mask = m2
             if not target_alive(im2):       # 只读后台缓存，不再强制等模型
                 continue                    # 目标没了 → 下一轮走死亡/拾取
             hp2 = hp_fraction(im2)
@@ -2355,7 +2612,7 @@ def main():
                     log("  ! 自身掉血但目标HP没掉（目标HP %d%%，自身HP %d%%）→ 已进入战斗：不左右转，边打边按 S 后退让怪追到正面" % (
                         t_hp2 * 100, hp2 * 100), lp)
 
-            # 当前是否仍在战斗中（自身掉血 / 打中目标 / 战斗记录红色受伤文字，均按 2s 窗口）
+            # 当前是否仍在战斗中（自身掉血 / 打中目标 / 战斗记录伤害文字，均按 2s 窗口）
             in_combat_now = bool(hurt or dropped or
                                  combat_active(time.time(), last_hurt_ts, last_our_hit_ts, last_log_ts))
 
@@ -2460,11 +2717,9 @@ def main():
                     continue
                 fix_n += 1
                 if hit_ok:
-                    # 已击中过目标：战斗中不再后退（避免后退引更多怪），也不左右转 → 原地继续按 1；
-                    # 若视野被遮挡（树木/建筑/地形）→ 左键拖拽调整镜头视角
-                    log("  按 1 没伤害（目标HP %d%%）→ 已击中过目标：停止后退/转身，原地继续按 1（第 %d 次）" % (
-                        t_hp2 * 100, fix_n), lp)
-                    combat_view_tweak(ch, lp, fix_n)
+                    # 已击中过目标（目标框HP缓存可能滞后；战斗记录OCR已确认“你击中X造成伤害”）：不再后退、
+                    # 不左右转、也不用拖镜头调视角 → 原地继续按 1，等目标框HP跟上（4s 没新证据会自动清 hit_ok）
+                    fix_n = 0
                 elif combat_lock:
                     # 已进入战斗（在打/被攻击/已拉怪）：绝不转身、不转圈；还没打中过目标 → 继续边按 1 边按 S 后退，
                     # 靠后退调整朝向（怪会追到正面），退满 COMBAT_BACK_MAX 步后原地按 1 等判定
@@ -2630,6 +2885,7 @@ def main():
             time.sleep(0.3)
 
     ui_reader_stop()
+    clog_stop()
     log("自动打怪结束：用时 %.0fs，击杀 %d 次" % (time.time() - t0, kills), lp)
     print("LOG:", lp)
 

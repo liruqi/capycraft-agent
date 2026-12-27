@@ -10,3 +10,4 @@ audio_clips/
 models/
 test_audio/
 _probe.py
+.pydeps/
