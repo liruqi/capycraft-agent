@@ -29,7 +29,9 @@
        （近战怪会自己跑过来）；进入战斗后 COMBAT_NO_FORWARD_SEC(3s) 内也绝不往前走；距离用“选中目标后动作条
        2/4/5/8 按键数字颜色”判断（2/4/5 红=不在近战距离，8 红=精灵火 30 码也够不着/怪离很远；白=在距离内；
        读不到再退回名字板宽度估算）；战斗中够不着又离得远且 HP 低 → 先变人形给自己回血（战斗回血不因挨打断，回完变回猎豹继续打）；
-       只有持续掉血 + 目标名字板很窄 + 一直打不中 → 疑似远程怪才小步靠近；没伤害 → reengage（转身/转圈找，等待期内不往前）
+       只有持续掉血 + 目标正前方 + 一直没有近战接触（目标头像右上角连击点=0、近战技能红、且本场战斗未贴身打过）
+       → 疑似远程怪才小步靠近；目标有连击点（近战怪）/战斗中绝不主动前进、不转身/转圈找；
+       没进战斗且没近战接触时没伤害 → reengage（转身/转圈找，等待期内不往前）
   4) 战斗中若出现精英 add（ShaguPlates 名字板等级带 “+” 号）→ 立刻 Esc、转身跑开
   5) 刚打死（上一轮目标还在打，现在目标框空了）→ 先看要不要回血，再在怪死的位置右键拾取（多点位尝试）
   6) 回血 + 常驻 buff 合并成同一次“人形态会话”（human_self_care）：脱战后 HP < 90% 或 buff 到期时，
@@ -669,6 +671,13 @@ TGT_DEAD_BOX = (300, 95, 350, 113)    # 目标框“死亡”两字（黄色，�
 DEATH_CLEAR_HOLD_SEC = 8.0            # OCR 看到目标死亡后这段时间内，一停止掉血就按“刚脱战”处理
 DEATH_ALIVE_FORCE_SEC = 3.0           # 刚脱战后目标框本地读不了（尺寸变了）时，这段时间内强制 alive=False
 
+# 目标头像右上角竖排连击点（猫德/盗贼，最多 5 点；1243x1025 客户区实测 x≈431~455, y≈68~113）：
+# 点亮的是红色圆点（未点亮为灰黑色圆点）；注意别跟玩家头像上方那排 1~5 的换装备插件按钮搞混。
+# 连击点只由近战打中当前目标攒出、且与目标绑定 → cp>0 是“正在贴身打这个近战怪”的铁证，
+# 绝不能当成远程怪往前走；用户要求：跟有连击点数的怪战斗过程中不要主动前进。
+CP_BOX = (428, 64, 460, 114)
+CP_RED_MIN_PX = 2                     # 单行至少这么多红色像素才算一个点亮圆点
+
 
 def target_dead_local(im):
     """本地像素判断目标框里显示的目标是否已经死亡（尸体仍被选中/目标框残留）：
@@ -727,6 +736,34 @@ def target_selected_local(im):
     if yel >= 60 and red < 8:
         return False                        # 有目标名字但血条空 → 尸体（存活目标实测红血条约 1470 像素）
     return bool(yel >= 60 or red >= 60)
+
+
+def combo_points(im):
+    """目标头像右上角竖排亮起的连击点数（0~5）。
+    逐行扫描红色点亮圆点并按连续行分组：每个红点约 4~6px 高、相邻点间隔 ~10px，
+    所以一段连续红行 = 1 点连击点。实测 1 点时 10 个红像素集中在 y≈73~76，0 点时 0 个；
+    灰色未点亮圆点/金色头像边框/紫蓝色帽子均不满足红色阈值。"""
+    try:
+        rgb = im.convert("RGB")
+        W, H = rgb.size
+        if W < CP_BOX[2] + 2 or H < CP_BOX[3] + 2:
+            return 0
+        px = rgb.load()
+    except Exception:
+        return 0
+    bands = 0
+    in_band = False
+    for y in range(CP_BOX[1], CP_BOX[3]):
+        red = 0
+        for x in range(CP_BOX[0], CP_BOX[2]):
+            r, g, b = px[x, y]
+            if r >= 140 and r - g >= 60 and r - b >= 50 and g <= 130 and (g - b) <= 50:
+                red += 1
+        lit = red >= CP_RED_MIN_PX
+        if lit and not in_band:
+            bands += 1
+        in_band = lit
+    return min(5, bands)
 
 
 def target_selected(im, lp=None, force=False):
@@ -1373,13 +1410,20 @@ def press_key_fast(ch, lp, key, what="按键"):
 # ---------------- 猎豹输出循环（4 爪击 ×4 → 2 凶猛撕咬 ×1）+ 精灵火 c ----------------
 # 用户要求：猎豹形态不再按 1（宏打不出连击点），直接按技能键 4 爪击 4 次 + 2 凶猛撕咬 1 次循环；
 # 起手按 c 精灵火，然后走循环；战斗中每 40s 补一次精灵火。
-_COMBO = {"i": 0, "need_faerie": True, "last_faerie_ts": 0.0, "last_faerie_try": 0.0, "spell_ts": 0.0}
+_COMBO = {"i": 0, "need_faerie": True, "last_faerie_ts": 0.0, "last_faerie_try": 0.0,
+          "spell_ts": 0.0, "melee_contact": False}
 
 
 def combo_need_open():
-    """新目标/重新开打：标记起手精灵火，并把连击循环重置回第一下爪击(4)。"""
+    """新目标/重新开打：标记起手精灵火，把连击循环重置回第一下爪击(4)，清掉“近战接触”粘滞标记。"""
     _COMBO["need_faerie"] = True
     _COMBO["i"] = 0
+    _COMBO["melee_contact"] = False
+
+
+def note_melee_contact():
+    """本场战斗已确认贴身打过这个目标（攒到连击点 / 近战技能在射程内）→ 不再当成远程怪主动前进。"""
+    _COMBO["melee_contact"] = True
 
 
 def combo_next_key():
@@ -1674,12 +1718,21 @@ def hurt_hist_note(hist, ts, min_gap=1.5, keep=15.0):
     return len([t for t in hist if ts - t <= RANGED_HURT_WINDOW])
 
 
-def ranged_mob_evidence(now, hit_ok, hurt_hist, last_hurt_ts, bar, far_note=None):
-    """是否“疑似远程怪 / 怪离得远够不到”：还没打中过目标 + 持续掉血（最近 8s ≥2 次受击且最近 3s 还在掉）
-    + 目标确实不在近战距离：far_note 非空（由动作条 2/4/5/8 按键数字颜色判定，读不到再退回名字板宽度估算）。
-    只有这种情况才允许战斗中主动往前走；普通近战怪被 c 拉到后会自己跑过来，不需要往前走。
+def ranged_mob_evidence(now, hit_ok, hurt_hist, last_hurt_ts, bar, far_note=None,
+                        cp=0, melee_contact=False, facing_ok=True):
+    """是否“疑似远程怪 / 怪离得远够不到”：还没贴身打中过目标 + 持续掉血（最近 8s ≥2 次受击且最近 3s 还在掉）
+    + 目标确实在正前方且不在近战距离：far_note 非空（由动作条 2/4/5/8 按键数字颜色判定，读不到再退回名字板宽度估算）。
+    关键排除项（11:20 缝合傀儡是近战怪却因为“近战技能红=背对它”被误判成远程怪，主动按 W 前进挨打）：
+      - cp>0：目标头像右上角已经攒出猫德连击点 → 一定是近战怪，绝不前进；
+      - melee_contact：本场战斗曾贴身打到过它/近战技能在射程内 → 粘滞判为近战怪；
+      - not facing_ok：目标不在正前方，动作条 2/4/5 变红是“背对/朝向”问题而非距离远 → 靠按 S 后退调整，不前进。
+    只有以上都排除后仍持续挨打 + 一直够不着，才允许战斗中主动小步往前走。
     返回 (ok, 原因说明)。"""
+    if cp > 0 or melee_contact:
+        return False, ""
     if hit_ok:
+        return False, ""
+    if not facing_ok:
         return False, ""
     hurts = [t for t in hurt_hist if now - t <= RANGED_HURT_WINDOW]
     if last_hurt_ts <= 0.0 or (now - last_hurt_ts) > 3.0 or len(hurts) < RANGED_HURT_MIN_HITS:
@@ -3925,11 +3978,22 @@ def main():
                 # 动作条 2/4/5/8 按键数字颜色判定距离（红=超出距离；8 红=精灵火 30 码也够不着，怪离很远）
                 far_why = far_range_note(im2, tb_now)
                 far_mob = bool(far_why)
-                r_ok, r_why = ranged_mob_evidence(now3, hit_ok, hurt_hist, last_hurt_ts, tb_now, far_note=far_why)
                 facing_ok = tb_now is not None and abs(tb_now[0] - CENTER[0]) <= NO_DMG_DEADZONE
                 can_heal = heal_hp > 0 and hp2 > 0.02 and hp2 < heal_hp
                 heal_ready = (now3 - last_combat_heal_ts) >= COMBAT_HEAL_CD
                 combat_recent = recently_in_combat(now3, combat_lock, last_hurt_ts)
+                # 目标头像右上角的猫德连击点（0~5，点亮红点）：有连击点 = 正在贴身打这个近战怪 →
+                # 既不可能是“远程怪”，也绝不在战斗中主动前进（11:20 缝合傀儡就是被误判远程怪按 W 前进挨打）。
+                cp = combo_points(im2)
+                melee_cp = cp > 0
+                melee_contact = bool(_COMBO.get("melee_contact", False))
+                if melee_cp or ((not far_why) and combat_recent and alive and tb_now is not None):
+                    # 攒到连击点 / 近战技能在射程内 → 本场战斗粘滞记为近战接触，之后怪绕到背后也别误判成远程
+                    note_melee_contact()
+                    melee_contact = True
+                r_ok, r_why = ranged_mob_evidence(now3, hit_ok, hurt_hist, last_hurt_ts, tb_now,
+                                                  far_note=far_why, cp=cp, melee_contact=melee_contact,
+                                                  facing_ok=facing_ok)
                 if hit_ok:
                     # 已击中过目标（目标框HP缓存可能滞后；战斗记录OCR已确认“你击中X造成伤害”）：不再后退、
                     # 不左右转、不往前走、也不用拖镜头调视角 → 原地继续按技能，等目标框HP跟上（4s 没新证据会自动清 hit_ok）
@@ -3962,18 +4026,19 @@ def main():
                         log("  疑似远程怪/够不到（%s）但名字板不在正前方 → 不往前走（战斗中不转身）" % r_why, lp)
                     else:
                         log("  疑似远程怪/够不到（%s）→ 刚小步靠近过，本轮继续按技能" % r_why, lp)
-                elif combat_recent:
-                    if far_mob and can_heal and heal_ready:
+                elif combat_recent or melee_cp or melee_contact:
+                    if far_mob and can_heal and heal_ready and not melee_cp:
                         last_combat_heal_ts = now3
                         log("  ! 战斗中和怪离得远（%s）且 HP %.0f%% → 不往前走，先变人形给自己回血（第 %d 次）" % (
                             far_why, hp2 * 100, fix_n), lp)
                         combat_heal_self(ch, lp, heal_hp)
                         continue
-                    # 已进入战斗（在打/被攻击/最近 10s 内挨过打/已拉怪）：绝不往前走、不转身、不转圈；怪还没掉血 →
-                    # 继续边按技能边按 S 后退（直到怪物掉血为止，不限步数）
-                    log("  按 %s 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈、不往前走%s：%s（第 %d 次）" % (
+                    # 已进入战斗（在打/被攻击/最近 10s 内挨过打/已拉怪）或目标身上有连击点：
+                    # 绝不往前走、不转身、不转圈（不调 reengage）；怪还没掉血 → 继续边按技能边按 S 后退（直到怪物掉血为止）
+                    cp_note = "（有 %d 点连击点 → 近战怪，不主动前进）" % cp if melee_cp else ""
+                    log("  按 %s 没伤害（目标HP %d%%，自身HP %d%%）→ 战斗中不转向、不转圈、不往前走%s%s：%s（第 %d 次）" % (
                         atk_key, t_hp2 * 100, hp2 * 100,
-                        "（怪离得远但 HP 不低/刚回过血）" if far_mob else "",
+                        "（怪离得远但 HP 不低/刚回过血）" if far_mob else "", cp_note,
                         ("继续边按技能边按 S 后退（已退 %d 步，直到目标掉血才停）" % back_steps),
                         fix_n), lp)
                 elif pull_hold:
@@ -4009,14 +4074,14 @@ def main():
                                 int(PULL_HOLD_SEC), fix_n), lp)
                     else:
                         log("  目标没掉血 → 画面里看不到目标名字板（可能背对/侧对目标）→ 转身寻找并正对（第 %d 次修正）" % fix_n, lp)
-                    nb, what = reengage(ch, lp, last_bar, no_walk=no_fwd_recent)
+                    nb, what = reengage(ch, lp, last_bar, no_walk=(no_fwd_recent or melee_contact))
                     if nb:
                         last_bar = nb
                     label = {"face": "朝向不对 → 已转身正对目标",
                              "walk": "已正对但够不到 → 向前靠近",
                              "turn": "视野里没目标名字板 → 转身找到并正对",
                              "back": "跟丢目标 → 后退一点再找",
-                             "stay": "刚进入战斗 %.0fs 内 → 不往前走，原地继续按技能" % COMBAT_NO_FORWARD_SEC,
+                             "stay": "刚进入战斗/贴身近战怪 → 不往前走，原地继续按技能",
                              "none": "转一圈仍看不到目标 → 前进找"}.get(what, what)
                     log("  按 %s 没伤害（目标HP %d%%）→ %s" % (atk_key, t_hp2 * 100, label), lp)
                 hit_presses = 0
