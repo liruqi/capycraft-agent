@@ -64,6 +64,7 @@ COORD_PROMPT = "只输出图中的两个数字（玩家坐标），用英文逗�
 HOVER_DESK = (610, 495)              # 悬停在地图中央的桌面坐标
 
 TURN_MIN_MS, TURN_MAX_MS = 60, 1100
+TURN_STEP_MS = 100                  # 单次转向按键时长（每次只按 ~100ms；长按 600~850ms 实测误差太大/常整段丢失）
 STOP_DIST = 1.6                      # 到达判定（地图单位）
 MAX_ITERS = 45
 STUCK_LIMIT = 3
@@ -361,7 +362,7 @@ def _ensure_running(ch, p0):
     return "hold"
 
 
-TURN_PROBE_MS = int(40 * TURN_MS_PER_DEG)   # 朝向未知时每次原地右转约 40° 再试探（约 220ms）
+TURN_PROBE_MS = TURN_STEP_MS                 # 朝向未知时每次原地右转约 20°（单次 ~100ms）再试探
 PROBE_FORWARD_MS = 800                       # 试探前进时长（约走 1~3 单位，坐标至少跳 1）
 PROBE_MIN_MOVE = 0.35                        # 试探位移达到这个值就认为确实在朝该方向移动
 
@@ -377,15 +378,18 @@ def _probe_step(ch, x0, y0, forward_ms=PROBE_FORWARD_MS):
 
 
 def turn_towards(ch, heading, wanted, tag="  调整朝向："):
-    """已知当前朝向 heading、目标方位 wanted：按误差用 A/D 转到目标方向（直发按键）。返回新朝向估计。"""
+    """已知当前朝向 heading、目标方位 wanted：按误差用 A/D 分多次短按（每次 ~TURN_STEP_MS=100ms）转到目标方向。
+    一次长按 600~1100ms 实测误差太大（日志：右转 801ms 后实际朝向几乎没变、或转过头）→ 拆成 100ms 一步，
+    每步后重算剩余误差，最后不足一步按实际剩余角度按。返回新朝向估计。"""
     err = ang_diff(wanted, heading)
     if abs(err) < 9.0:
         return heading
     ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(err) * TURN_MS_PER_DEG)))
     key = K_TURN_R if err > 0 else K_TURN_L
-    if q_hold(ch, key, ms):
-        log("  %s%s %dms（朝向 %.0f° → 目标方位 %.0f°，误差 %+.0f°）" % (
-            tag, "右转" if err > 0 else "左转", ms, heading, wanted, err))
+    n = turn_press(ch, key, ms)
+    if n > 0:
+        log("  %s%s %dms（%d 步×~%dms，朝向 %.0f° → 目标方位 %.0f°，误差 %+.0f°）" % (
+            tag, "右转" if err > 0 else "左转", ms, n, TURN_STEP_MS, heading, wanted, err))
         return (heading + err) % 360.0
     log("  转向键失败（%s）" % ("右" if err > 0 else "左"))
     return heading
@@ -418,7 +422,7 @@ def _safety_escape(ch, why="引到怪"):
     except Exception:
         pass
     clear_target(ch)
-    ch.hold(K_TURN_R, 800)
+    turn_press(ch, K_TURN_R, 800)
     for _ in range(4):
         ch.hold(K_FORWARD, 1500)
     try:
@@ -628,6 +632,23 @@ def q_hold(ch, key, ms):
     return bool(r.get("ok"))
 
 
+def turn_press(ch, key, total_ms, step_ms=None):
+    """把一次转向拆成多次短按（每次 ≤ TURN_STEP_MS=100ms，中间隔 60ms 让游戏采样/生效），
+    返回成功按下的次数（0=失败）。实测长按 600~850ms 常整段丢失/误差极大；单次 ~100ms 稳定得多。"""
+    step = max(30, int(step_ms or TURN_STEP_MS))
+    left = int(total_ms)
+    n = 0
+    while left > 0:
+        ms = min(step, left)
+        if not q_hold(ch, key, ms):
+            return n
+        left -= ms
+        n += 1
+        if left > 0:
+            time.sleep(0.06)
+    return n
+
+
 def vision_obstacle(im, stuck=False):
     """问视觉模型：前方是否被挡住、该往哪边绕（选择题比让它直接报坐标可靠）。
     stuck=True 表示已经走不动被卡住，直接问往哪边绕。
@@ -657,17 +678,18 @@ def vision_obstacle(im, stuck=False):
 
 
 def vision_detour(ch, side):
-    """按模型建议绕障碍：向侧面转约 75°（back=掉头 170°）后前进一段。全部直发按键，毫秒级。"""
+    """按模型建议绕障碍：向侧面转约 75°（back=掉头 170°）后前进一段。转向拆成 ~100ms 短按（长按误差大），
+    前进仍一次按住（直发按键，毫秒级）。"""
     if side == "back":
-        q_hold(ch, K_TURN_R, 850)
+        turn_press(ch, K_TURN_R, 850)
         time.sleep(0.15)
         q_hold(ch, K_FORWARD, 1300)
     elif side == "right":
-        q_hold(ch, K_TURN_R, 380)
+        turn_press(ch, K_TURN_R, 380)
         time.sleep(0.15)
         q_hold(ch, K_FORWARD, 1400)
     else:
-        q_hold(ch, K_TURN_L, 380)
+        turn_press(ch, K_TURN_L, 380)
         time.sleep(0.15)
         q_hold(ch, K_FORWARD, 1400)
 
@@ -1446,11 +1468,12 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
                 if abs(err) >= 9.0:
                     ms = int(max(TURN_MIN_MS, min(TURN_MAX_MS, abs(err) * TURN_MS_PER_DEG)))
                     key = K_TURN_R if err > 0 else K_TURN_L
-                    r = ch.hold(key, ms)
-                    if not r.get("ok"):
-                        log("  转向键失败: %s" % str(r)[:70])
+                    n = turn_press(ch, key, ms)      # 拆成每次 ~100ms 短按，避免长按丢失/转过头
+                    if n <= 0:
+                        log("  转向键失败: %s" % ("右" if err > 0 else "左"))
                     else:
-                        log("  转向%s %dms（误差 %+.0f°）" % ("右" if err > 0 else "左", ms, err))
+                        log("  转向%s %dms（%d 步×~%dms，误差 %+.0f°）" % (
+                            "右" if err > 0 else "左", ms, n, TURN_STEP_MS, err))
                         heading = (heading + err) % 360.0
                         turn_acc += ms
                     time.sleep(0.15)
