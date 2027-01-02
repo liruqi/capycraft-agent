@@ -74,6 +74,7 @@ import urllib.request
 
 from PIL import Image
 
+import bridge
 import cfg
 import mapnav as mn
 import noca
@@ -742,7 +743,13 @@ def combo_points(im):
     """目标头像右上角竖排亮起的连击点数（0~5）。
     逐行扫描红色点亮圆点并按连续行分组：每个红点约 4~6px 高、相邻点间隔 ~10px，
     所以一段连续红行 = 1 点连击点。实测 1 点时 10 个红像素集中在 y≈73~76，0 点时 0 个；
-    灰色未点亮圆点/金色头像边框/紫蓝色帽子均不满足红色阈值。"""
+    灰色未点亮圆点/金色头像边框/紫蓝色帽子均不满足红色阈值。
+    NocaBridge（bridge.mode=on 且快照新鲜）优先：直接读 GetComboPoints("target")。"""
+    br = bridge.get()
+    if br.ok():
+        cp = br.target_cp()
+        if cp is not None:
+            return cp
     try:
         rgb = im.convert("RGB")
         W, H = rgb.size
@@ -768,7 +775,11 @@ def combo_points(im):
 
 def target_selected(im, lp=None, force=False):
     """目标框里是否真的选中了活着的怪：本地像素优先（可读时直接否决/确认模型缓存），
-    本地读不了（窗口尺寸变了等）才退回视觉模型结果。"""
+    本地读不了（窗口尺寸变了等）才退回视觉模型结果。
+    NocaBridge（mode=on 且快照新鲜）优先：UnitExists("target") 且未死亡。"""
+    br = bridge.get()
+    if br.ok():
+        return bool(br.target_exists() and not br.target_dead())
     loc = target_selected_local(im)
     if loc is not None:
         return loc
@@ -1075,8 +1086,62 @@ def ocr_player_coords(im, lp):
     return x, y
 
 
+def bridge_shadow_log(br, im, hp, t_hp_ui, alive, tgt_v=None, events_txt="", lp=None):
+    """bridge.mode=shadow：把桥接快照与当前视觉/像素读数并排打一行日志（不改任何行为），
+    用来确认两边一致后，再把 config.json 的 bridge.mode 改成 on。"""
+    bhp = br.hp_pct()
+    btgt = br.target_name()
+    bthp = br.target_hp_pct()
+    bcp = br.target_cp()
+    bform = br.form_name()
+    bdist = br.target_dist()
+    bmelee = br.target_melee()
+    bpb = br.target_player_behind()
+    btb = br.target_target_behind()
+    bpos = br.pos()
+    # 视觉/像素侧（主循环本轮已有的读数 + 像素判定；不重复调模型请求）
+    cp_v = combo_points(im)
+    form_v = form_of(im)
+    diffs = []
+    b_has_tgt = bool(br.target_exists() and not br.target_dead())
+    if b_has_tgt != bool(alive):
+        diffs.append("选中 视觉=%s/桥接=%s" % (bool(alive), b_has_tgt))
+    if alive and b_has_tgt and tgt_v and btgt:
+        if (tgt_v not in btgt) and (btgt not in tgt_v):
+            diffs.append("目标名 视觉=%s/桥接=%s" % (tgt_v, btgt))
+    if bcp is not None and cp_v != bcp:
+        diffs.append("连击 视觉=%s/桥接=%s" % (cp_v, bcp))
+    if bform in ("humanoid", "cat", "bear") and form_v != "unknown" and form_v != bform:
+        diffs.append("形态 视觉=%s/桥接=%s" % (form_v, bform))
+    if bhp is not None and hp > 0.02 and abs(bhp - hp) > 0.06:
+        diffs.append("HP 视觉=%.0f%%/桥接=%.0f%%" % (hp * 100, bhp * 100))
+    if alive and b_has_tgt and bthp is not None and t_hp_ui is not None and abs(bthp - t_hp_ui) > 0.08:
+        diffs.append("目标HP 视觉=%.0f%%/桥接=%.0f%%" % (t_hp_ui * 100, bthp * 100))
+    log("  [桥接影子] 桥接: 战斗=%d HP=%s 目标=%s(%s%%) cp=%s 形态=%s 距离=%s 近战=%s 玩家背后=%s 怪背后=%s 坐标=%s 区域=%s"
+        " | 视觉: HP=%.0f%% 选中=%d 目标=%s(%s%%) cp=%d 形态=%s | 事件=%s%s" % (
+            int(bool(br.in_combat())),
+            ("%.0f%%" % (bhp * 100)) if bhp is not None else "-",
+            btgt or "无", ("%.0f" % (bthp * 100)) if bthp is not None else "-",
+            ("%d" % bcp) if bcp is not None else "-", bform or "-",
+            ("%.1f" % bdist) if bdist is not None else "-",
+            ("1" if bmelee else "0") if bmelee is not None else "-",
+            ("1" if bpb else "0") if bpb is not None else "-",
+            ("1" if btb else "0") if btb is not None else "-",
+            ("(%.1f,%.1f)" % bpos) if bpos else "-", br.zone() or "-",
+            hp * 100, int(bool(alive)), tgt_v or "-",
+            ("%.0f" % (t_hp_ui * 100)) if t_hp_ui is not None else "-",
+            cp_v, form_v, events_txt or "-",
+            ("  ⚠差异: " + "; ".join(diffs)) if diffs else "  ✓一致"), lp)
+
+
 def read_position(ch, lp):
-    """开图 → 读玩家坐标 → 关图。返回 (x, y) 或 None"""
+    """读玩家坐标 (x, y)。NocaBridge（mode=on 且快照新鲜）优先：GetPlayerMapPosition 0~100，免开图/OCR；
+    读不到再退回 开图 → OCR → 关图。"""
+    br = bridge.get()
+    if br.ok():
+        pos = br.pos()
+        if pos:
+            return pos
     im = open_map(ch, lp)
     if im is None:
         return None
@@ -1953,7 +2018,13 @@ def reengage(ch, lp, last_bar_xy, no_walk=False):
 # ---------------- 脱战回血（变人形 → F1 选自己 → 2 → 3） ----------------
 
 def form_of(im):
-    """看玩家头像框资源条颜色判断形态：蓝=人形(法力)，黄=猎豹(能量)，红=熊(怒气)，unknown=看不清/空条"""
+    """看玩家头像框资源条颜色判断形态：蓝=人形(法力)，黄=猎豹(能量)，红=熊(怒气)，unknown=看不清/空条。
+    NocaBridge（bridge.mode=on 且快照新鲜）优先：GetShapeshiftForm() → caster/cat/bear/travel/..."""
+    br = bridge.get()
+    if br.ok():
+        f = br.form_name()
+        if f in ("humanoid", "cat", "bear", "travel", "aquatic", "moonkin", "tree"):
+            return f
     reg = im.convert("RGB").crop(RES_CROP)
     px = reg.load()
     blue = yellow = red = 0
@@ -3021,6 +3092,26 @@ def main():
     ui_reader_start(lp)
     clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/死亡事件）
 
+    # ---- NocaBridge 桥接（AddOns/NocaBridge → CustomData/noca_state.json）----
+    # mode=shadow：只打对比日志，不改现有视觉/OCR 行为；mode=on：HP/目标/连击/形态/战斗/坐标优先用桥接（过期自动回退）。
+    br = bridge.get()
+    BR_SHADOW_LOG_SEC = float(cfg.get("bridge.log_interval_sec", 5.0) or 5.0)
+    last_br_log = 0.0
+    br_recent = []          # 最近几条桥接事件名（影子日志展示用）
+    if br.enabled and br.mode != "off":
+        br.poll()
+        try:
+            br.send_cmd("set", rate_in=float(cfg.get("bridge.rate_in", 0.1)),
+                        rate_out=float(cfg.get("bridge.rate_out", 0.3)))
+        except Exception:
+            pass
+        if br.snap:
+            log("桥接 NocaBridge: 已收到快照（mode=%s，%.1fs 前更新，插件 v%s）" % (
+                br.mode, br.age() or 0.0, br.snap.get("ver")), lp)
+        else:
+            log("桥接 NocaBridge: 已启用（mode=%s）但还没收到快照 → 需游戏加载 NocaBridge 插件（新装插件要重启游戏）；"
+                "未收到时自动沿用原视觉/OCR" % br.mode, lp)
+
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
         sys.exit("指定的任务没在 pfQuest 数据里匹配到：%s" % ", ".join(str(x) for x in quest_specs))
@@ -3206,6 +3297,38 @@ def main():
             continue
 
         now = time.time()
+        # NocaBridge 桥接：轮询快照（mtime 变了才解析）+ 处理插件事件。
+        # 事件：player_hurt（掉血）→ 立刻记“正在挨打”（不必等视觉模型/OCR）；其余事件先只展示/记日志。
+        br_live = False
+        br_ok = False
+        if br.enabled and br.mode != "off":
+            br.poll()
+            br_live = br.use()
+            br_ok = br.ok()
+            if br_live:
+                for _ev in br.take_events():
+                    _e = _ev.get("e") or ""
+                    if _e:
+                        br_recent.append(_e)
+                        if len(br_recent) > 6:
+                            del br_recent[0]
+                    if _e == "player_hurt" and br_ok:
+                        hurt_hist_note(hurt_hist, now)
+                        last_hurt_ts = max(last_hurt_ts, now)
+                        note_hurt_wall(now)
+                        engaged = True
+                        if now - last_hurt_log > 4.0:
+                            last_hurt_log = now
+                            log("  ! 桥接：受到伤害 dmg=%s（hp=%s）→ 正在被攻击" % (_ev.get("dmg"), _ev.get("hp")), lp)
+                    elif _e == "player_dead" and br_ok:
+                        if now - last_log_log > 6.0:
+                            last_log_log = now
+                            log("  ! 桥接：角色死亡（UnitIsDead=1）", lp)
+                    elif _e == "combat_end" and br_ok:
+                        if now - last_log_log > 6.0:
+                            last_log_log = now
+                            log("  · 桥接：脱战（UnitAffectingCombat=0）", lp)
+        br_combat = bool(br_ok and br.in_combat())
         # 每轮清一次残留按键：切窗口/热键中断丢 keyup 时 Ctrl/Shift/Alt 或 1/S 会卡在游戏里，
         # 之后自动按 1 变成 Ctrl+1 或被忽略 → 放不出技能、攒不上连击点（手动按 1 反而正常）。
         if fast_ready(lp):
@@ -3295,6 +3418,21 @@ def main():
         if alive and death_clear_ts > 0.0 and (now - death_clear_ts) < DEATH_ALIVE_FORCE_SEC \
                 and target_dead_local(im) is None:
             alive = False       # 目标框本地读不了（窗口尺寸变了）时信任 OCR 死亡记录 → 按无目标/刚脱战处理
+        if br_ok:
+            # 桥接（mode=on）：HP / 目标HP 以插件读数为准（100ms 级，不用等视觉模型/像素）
+            bhp = br.hp_pct()
+            if bhp is not None and bhp > 0.02:
+                hp = bhp
+            if br.target_exists():
+                bthp = br.target_hp_pct()
+                if bthp is not None:
+                    t_hp_ui = bthp
+        elif br_live and (now - last_br_log) >= BR_SHADOW_LOG_SEC:
+            last_br_log = now
+            try:
+                bridge_shadow_log(br, im, hp, t_hp_ui, alive, ui.get("target"), ",".join(br_recent[-4:]), lp)
+            except Exception as _be:
+                log("  [桥接影子] 对比失败: %s" % str(_be)[:80], lp)
         # 注意：alive 判 False 是为“没选中怪/目标已死”（Tab/左键选怪），不再单靠模型缓存
         if hp > 0.02:
             if prev_hp is not None and prev_hp > 0.02 and hp < prev_hp - 0.006:
@@ -3337,7 +3475,7 @@ def main():
         in_combat = combat_active(now, last_hurt_ts, last_our_hit_ts, last_log_ts)  # 自身掉血/打中目标/战斗记录伤害文字
         # 脱战是否稳定：只看自身最近是否还在持续掉血（2s 内没再掉血 = 脱战/安全），不看血量满没满
         stable = (last_hurt_ts <= 0.0) or (now - last_hurt_ts >= HEAL_STABLE_SEC)
-        in_fight_now = bool(in_combat or engaged or hit_ok)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”）
+        in_fight_now = bool(in_combat or engaged or hit_ok or br_combat)   # 当前处于战斗中（仅真实战斗信号，不含“选了目标/拉过怪”；桥接 mode=on 时含 UnitAffectingCombat）
         hurt_recent = (last_hurt_ts > 0.0) and (now - last_hurt_ts < COMBAT_HURT_RECENT_SEC)   # 最近 3s 真的在挨打（才需要边打边退）
         # 怪物刚掉过血（已经打到怪了）→ 停止按 S 后退，后退计数清零（下次再被打不掉血时重新从第 1 步数）
         if mob_losing_hp(now, last_drop_ts):

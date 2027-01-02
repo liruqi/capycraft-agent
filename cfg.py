@@ -44,6 +44,22 @@ DEFAULTS = {
         "combat_log_tab_x": 122,          # “战斗记录”tab 中心的客户区坐标（按 1243x1025 校准，换 UI 布局/分辨率时改）
         "combat_log_tab_y": 752,
     },
+    # NocaBridge 插件状态桥（AddOns/NocaBridge → CustomData/noca_state.json）
+    "bridge": {
+        "enabled": True,        # false = 完全不用桥接
+        "mode": "shadow",       # shadow=只对比日志（不改现有行为）；on=用桥接数据替代视觉/OCR；off=同 disabled
+        "state_file": "",       # 留空 = <wow_dir>/CustomData/noca_state.json，自动兜底 <wow_dir>/Imports/noca_state.txt
+        "cmd_file": "",         # 留空 = <wow_dir>/CustomData/noca_cmd.txt（反向命令：ping/set/dump/on/off）
+        "timeout_sec": 1.5,     # 快照多久没更新算失效（回退旧视觉/OCR）
+        "log_interval_sec": 5.0,  # 影子对比日志间隔（秒）
+        "rate_in": 0.1,         # 战斗内插件写快照间隔（秒）
+        "rate_out": 0.3,        # 脱战写快照间隔（秒）
+        # 朝向：GetPlayerFacing() 角度换算成寻路方位角（0=北，顺时针）= sign * facing + offset。
+        # 默认 facing_use=False：nav 仍用“走一步实测朝向”，只把桥接朝向对照打进日志供校准；校准后设 true 免去试探。
+        "facing_use": False,
+        "facing_sign": 1,
+        "facing_offset_deg": 0.0,
+    },
     "quest": {
         "progress_enabled": True,       # 读任务日志 OCR 任务进度：完成后只打/只去未完成的目标怪刷新区域
         "progress_refresh_sec": 60,     # 定时刷新任务进度的间隔（秒）

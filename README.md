@@ -158,6 +158,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Sys
 2. **必需插件**（放入 `Interface\AddOns\`）：
    - `pfQuest` 与 `pfQuest-turtle`：`pfdb.py` 直接解析其 `db\quests*.lua`、`db\units*.lua`（任务目标、怪物刷新点、NPC 名称与坐标）。没有它们仍可用 `farm.py --mob 怪名`，但 `--quest` / `--quest-id`、`找npc交任务：[任务名]` 不可用。
    - `ShaguPlates`：姓名板样式（粉红血条 + 右侧纯黑 + 等级区精英后缀 `+ / R+ / R`），`farm.py` 的姓名板/精英检测按它适配。
+   - `NocaBridge`（可选、强烈推荐）：`AddOns\NocaBridge\` 单 Lua 插件，把战斗/目标/距离/坐骑/坐标/连击点/形态/buff 写到 `CustomData\noca_state.json`，供 `bridge.py` 读取（见「NocaBridge 插件与桥接协议」）。**新装插件需重启游戏一次**；没装/没收到快照时脚本自动沿用原视觉/OCR，不影响使用。
 3. **窗口与画面**：
    - 游戏设为**窗口化**，客户区必须为 **1234×1023**（本仓库所有截图裁剪坐标、血条/姓名板像素阈值都按它标定；桌面偏移 `(0,6)` 时全屏窗口在 1280×1024 桌面上正好是这个尺寸）。换分辨率或 UI 缩放需要重调 `farm.py` / `navigate.py` / `questrun.py` 顶部的像素常量。
    - 游戏语言：简体中文（OCR 提示词按中文写）；关闭会遮挡画面的插件提示。
@@ -252,6 +253,31 @@ python -W ignore cfg.py
 | `chat.combat_log_tab_y` | `752` | 同上，y 坐标 |
 
 点击优先用直接鼠标事件（`SetCursorPos + mouse_event`，不依赖 NOCA），窗口不在前台/失败才回退 NOCA `/mouse/click`；点击前会把游戏窗口切回前台。
+
+### 状态桥 NocaBridge（`bridge`）
+
+插件把实时游戏状态写进 `<wow_dir>\CustomData\noca_state.json`，`bridge.py` 读取后供 `farm.py` / `questrun.py` 使用。
+`mode` 默认 `shadow`（只输出 `[桥接影子] … | 视觉 … ✓一致/⚠差异` 对比日志，不改任何行为）；确认一致后改为 `on`
+（HP / 目标 / 连击点 / 形态 / 战斗 / 坐标优先用桥接，快照过期或读不到自动回退旧视觉/OCR）。
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `bridge.enabled` | `true` | 是否启用桥接；`false` 完全停用（不读文件、不发命令） |
+| `bridge.mode` | `"shadow"` | `shadow`=只对比日志；`on`=使用桥接数据；`off`=同停用 |
+| `bridge.state_file` | `""` | 留空 = 自动按顺序找 `CustomData/noca_state.json`、`Imports/noca_state.txt` |
+| `bridge.cmd_file` | `""` | 留空 = `CustomData/noca_cmd.txt`（反向命令通道） |
+| `bridge.timeout_sec` | `1.5` | 快照文件多久没更新算过期（过期即回退旧逻辑） |
+| `bridge.log_interval_sec` | `5.0` | 影子对比日志间隔（秒） |
+| `bridge.rate_in` / `bridge.rate_out` | `0.1` / `0.3` | 启动时通过反向命令 `set` 下发给插件：战斗内 / 脱战写快照间隔（秒） |
+| `bridge.facing_use` | `false` | `true` 时寻路直接用桥接朝向（需先用对照日志校准下面两项） |
+| `bridge.facing_sign` / `bridge.facing_offset_deg` | `1` / `0.0` | `heading = sign × GetPlayerFacing() + offset` |
+
+**已完成接入（`mode=on` 时生效）**：
+
+- `farm.py`：自身 HP、目标 HP、目标是否选中、连击点 `GetComboPoints`、形态 `GetShapeshiftForm`、`UnitAffectingCombat` 战斗状态、坐标 `read_position`；
+  另外 `player_hurt` 事件直接记“正在挨打”（`last_hurt_ts`/`hurt_hist`），不用等视觉模型或战斗记录 OCR。
+- `questrun.py`：`read_pos` 直接用桥接坐标（不再开图/悬停/OCR，导航每轮更快更稳）；`nav_to` 起点优先用桥接坐标；
+  `align_to_target` 在有 `GetPlayerFacing` 时打一行 `🧭 桥接朝向对照 … vs 实测 … → 差 …` 供校准（校准后设 `facing_use=true` 免去“走一步测朝向”）。
 
 ### 任务进度（`quest`）
 
@@ -444,6 +470,104 @@ python -W ignore questrun.py goto 77 58
 
 ---
 
+## NocaBridge 插件与桥接协议（v1）
+
+`Interface\AddOns\NocaBridge\`（`NocaBridge.toc` + `NocaBridge.lua`，无依赖，约 590 行）把实时游戏状态写成 JSON 文件；
+`bridge.py` 读取并对外提供 `in_combat()` / `target_*()` / `pos()` 等接口；`farm.py` / `questrun.py` 由 `bridge.mode` 决定是否采用。
+
+### 文件通道
+
+| 文件（相对游戏根目录） | 方向 | 写入方式 | 说明 |
+|---|---|---|---|
+| `CustomData/noca_state.json` | 插件 → 脚本 | Nampower `WriteCustomFile(name, text, "w")`（临时文件+改名，原子） | 单行 UTF-8 JSON 快照；战斗中每 100ms、脱战每 300ms 覆盖写一次（事件触发时 ≥30ms 间隔立即写） |
+| `Imports/noca_state.txt` | 插件 → 脚本 | Nampower/SuperWoW `ExportFile` 兜底（Nampower 不可用时） | 同内容；`bridge.py` 自动按顺序找这两个路径 |
+| `CustomData/noca_cmd.txt` | 脚本 → 插件 | `bridge.send_cmd()` 先写 `.tmp` 再 `os.replace` | 反向命令；插件每 250ms `ReadCustomFile` 轮询，内容变化才处理 |
+
+反向命令是单行 JSON（`id` 用于回执匹配，插件的回执写到快照 `cmd` 字段）：`{"id":17,"op":"ping"}`
+
+| `op` | 参数 | 作用 |
+|---|---|---|
+| `ping` | — | 追加 `pong` 事件并在 `cmd` 字段回 `{"id","ok":1,"op":"ping"}` |
+| `set` | `rate_in` / `rate_out`（秒） / `events_max`（条） | 调刷新节奏（`rate_in` 0.03~2、`rate_out` 0.05~5、`events_max` 4~64）；farm 启动时自动下发 |
+| `dump` | — | 立刻写一次快照 |
+| `off` / `on` | — | 暂停 / 恢复写快照（`off` 期间仍写最后一次回执） |
+
+自定义命令：`/nocabridge`（或 `/nb`）`status | dump | on | off | ping`（聊天框打印状态）。
+反向通道**不提供任何游戏操作**（按键/移动仍由 Python 通过 `keybd_event` 直接发），避免插件替脚本做决策。
+
+### 快照（单行 JSON，示例已展开）
+
+```json
+{
+ "v":1,"addon":"NocaBridge","ver":"1.0.0","seq":12873,"boot":"1735800000-12345","t":12345.68,"wall":1735800123,
+ "caps":{"np":"4.2.0","sw":"1.5 by Balake","xp":1,"wf":"np","err":0},
+ "player":{"name":"角色名","dead":0,"ghost":0,"hp":812,"hpmax":1000,"hp_pct":81.2,
+   "power":120,"powermax":300,"ptype":"energy","lvl":60,"form":3,"form_name":"cat",
+   "mounted":0,"mount_id":0,"combat":1,"combat_t0":12341.2,"moving":1,
+   "x":34.28,"y":66.12,"geo":1,"zone":"悲伤沼泽","subzone":"","mapinfo":"",
+   "facing":103.4,"facing_rad":1.80},
+ "target":{"exists":1,"name":"缝合傀儡","guid":"0x…","hp":310,"hpmax":1000,"hp_pct":31.0,
+   "dead":0,"combat":1,"can_attack":1,"lvl":58,"cls":"亡灵","class":"normal","cp":3,
+   "dist":4.2,"melee":1,"p_behind":1,"t_behind":0,"tt_is_me":1},
+ "loot":{"open":0,"items":0},
+ "buffs":[{"id":963,"tex":"Interface\\Icons\\…","left":12.3}],
+ "events":[{"seq":5521,"t":12341.2,"e":"combat_start"}],
+ "cmd":{"id":17,"ok":1,"op":"ping"}
+}
+```
+
+字段口径（都可以单独用）：
+
+| 字段 | 来源 | 说明 |
+|---|---|---|
+| `player.combat` | `UnitAffectingCombat("player")` | 1=战斗中；`events` 里另有 `combat_start` / `combat_end`（毫秒级进出战斗时间） |
+| `player.hp/hpmax/hp_pct` | `UnitHealth` / `UnitHealthMax` | 百分比 0~100（1 位小数） |
+| `player.form/form_name` | `GetShapeshiftForm()` | 0=caster(人形) 1=bear 2=aquatic 3=cat 4=travel 5=moonkin 6=tree |
+| `player.mounted/mount_id` | `GetUnitField("player","mountDisplayId")`（Nampower 2.8+） | >0 即坐骑状态，值为坐骑显示 ID |
+| `player.x/y/geo` | `GetPlayerMapPosition("player")×100` | 0~100 地图坐标（与 pfQuest 刷新点同系）；`geo=1` 才有效（副本/读不到为 0，Python 回退旧坐标）。坐标读到 0,0 且世界地图没开时，插件限频调 `SetMapToCurrentZone()` 对齐 |
+| `player.zone/subzone/mapinfo` | `GetRealZoneText()` / `GetSubZoneText()` / `GetMapInfo()` | 区域名；地图 id 由 Python 用 pfdb 的 zones 名表映射 |
+| `player.facing/facing_rad` | `GetPlayerFacing()` | 原始弧度 + 换算成度（方向以实测校准，见下） |
+| `target.exists/name/guid` | `UnitExists` / `UnitName` / `GetUnitGUID` | 当前目标（`exists=0` 时其他字段省略） |
+| `target.hp/hpmax/hp_pct/dead/combat` | `UnitHealth*` / `UnitIsDead` / `UnitAffectingCombat("target")` | 目标血量与状态 |
+| `target.cp` | `GetComboPoints("target")` | 连击点 0~5（不再靠像素判红点） |
+| `target.dist` | `UnitXP("distanceBetween","player","target")` | 精确距离（码）；UnitXP 不可用时为 `null` |
+| `target.melee` | `UnitXP("distanceBetween","player","target","meleeAutoAttack") == 0` | 1=真的够得着（近战范围内），不靠动作条数字颜色猜 |
+| `target.p_behind` / `target.t_behind` | `UnitXP("behind","player","target")` / `UnitXP("behind","target","player")` | 玩家在怪背后 / 怪在玩家背后（被绕背），区分“背对”与“被绕背” |
+| `loot.open/items` | `LootFrame:IsShown()` / `GetNumLootItems()` | 拾取框是否打开 |
+| `buffs[]` | `GetPlayerBuffTexture/TimeLeft/ID` | 每个 buff 的 `id`（SuperWoW）、`tex`、`left` 剩余秒数 |
+| `events[]` | 事件回调 | 最近 `events_max`（默认 24）条；`seq` 递增，Python 按 `seq` 去重；`t` 为 `GetTime()`（相对登录秒） |
+
+事件类型：`hello`、`combat_start`、`combat_end`、`target_changed`、`player_hurt`（掉血，带 `hp/dmg`）、`player_dead`、`player_alive`、
+`form_changed`、`loot_opened`、`loot_closed`、`zone_changed`、`pong`。
+
+### Python 侧（`bridge.py`）
+
+```powershell
+python -W ignore bridge.py status          # 最新快照摘要（--json 打印原始 JSON）
+python -W ignore bridge.py watch 10        # 连续 10 秒每秒打印一行
+python -W ignore bridge.py ping            # 发 ping 等回执（验证反向通道）
+python -W ignore bridge.py set rate_in=0.05 rate_out=0.2 events_max=32
+python -W ignore bridge.py dump | off | on
+```
+
+接口：`bridge.get()` 单例 → `poll()`、`fresh()`（文件 mtime ≤ `timeout_sec`）、`ok()`（enabled + mode=on + fresh）、`use()`（enabled + 非 off + fresh）、
+`in_combat()`、`hp_pct()`、`target_exists()`、`target_name()`、`target_hp_pct()`、`target_dead()`、`target_cp()`、`target_dist()`、`target_melee()`、
+`target_player_behind()`、`target_target_behind()`、`pos()`、`zone()`、`form_name()`、`mounted()`、`facing()`、`buffs()`/`buff_ids()`/`has_buff_id(id)`、
+`take_events(max_age=2.0)`、`send_cmd(op, wait=…)`。
+
+### 校准朝向（可选）
+
+`GetPlayerFacing()` 与寻路方位角（0=北、顺时针，`questrun.bearing`）的换算：`heading = facing_sign × facing + facing_offset_deg`。
+默认 `facing_use=false`：寻路仍用“走一步实测朝向”，只在日志打 `🧭 桥接朝向对照 X°（GetPlayerFacing=…）vs 实测 Y° → 差 Z°`。
+按一次导航日志的差值设好 `facing_sign`（1 或 -1）和 `facing_offset_deg`，再把 `facing_use` 改 `true`，寻路就不用试探走一步、直接按桥接朝向转。
+
+### 首次启用步骤
+
+1. 确认 `D:\Games\TurtleWoW\Interface\AddOns\NocaBridge\` 下 `NocaBridge.toc`、`NocaBridge.lua` 存在；**重启游戏客户端**（新插件目录需重启才加载；`/reload` 不行）。
+2. 进世界后 `python -W ignore bridge.py status`：应显示 `文件 …\CustomData\noca_state.json（0.xs 前更新，新鲜）` 以及 HP/目标/坐标/区域。
+3. `config.json` 的 `bridge.mode` 先保持默认 `shadow` 跑一场战斗，看日志 `[桥接影子] 桥接: … | 视觉: … ✓一致`；确认一致后改成 `on` 重启 `farm.py`。
+4. 没收到快照时，farm 启动日志会提示 `桥接 NocaBridge: 已启用（mode=…）但还没收到快照 …`，所有功能自动沿用旧视觉/OCR 逻辑。
+
 ## 目录结构
 
 ```text
@@ -454,6 +578,7 @@ noca-agent/
 ├── questrun.py      ⭐ 按任务/NPC/坐标寻路的执行器（NumLock 奔跑 + A/D 纠偏）
 ├── voicecmd.py      ⭐ 语音/文字控制台（Alt+C 弹窗 + STT + 派发）
 ├── nlcmd.py         ⭐ 自然语言 → 结构化计划（中英文、错字容错）
+├── bridge.py        ⭐ NocaBridge 状态桥读取端（读 CustomData/noca_state.json，发反向命令，CLI 诊断）
 ├── stt.py           faster-whisper 本地语音识别 + 麦克风 VAD 采集
 ├── pausectl.py      Alt+Z 全局暂停开关（状态文件 + 监听）
 ├── noca.py          NOCA HTTP 客户端 + 窗口/前台/截图工具（Win32）

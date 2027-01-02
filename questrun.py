@@ -34,6 +34,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
+import bridge
 import cfg
 import mapnav as mn
 import noca
@@ -298,7 +299,16 @@ def stop_autorun(ch):
 
 
 def read_pos(ch, tag=""):
-    """抓图 → 若底栏坐标没显示则重新悬停/开图 → OCR 坐标。返回 (x,y) 或 None"""
+    """读当前地图坐标 (x,y)。
+    NocaBridge（bridge.mode=on + 快照新鲜 + geo=1）优先：GetPlayerMapPosition 0~100，免开图/悬停/OCR；
+    读不到时退回：抓图 → 若底栏坐标没显示则重新悬停/开图 → OCR 坐标。"""
+    br = bridge.get()
+    if br.enabled and br.mode == "on":
+        br.poll()
+        if br.ok():
+            pos = br.pos()
+            if pos:
+                return pos
     for _ in range(3):
         im = grab()
         if not map_visible(im):
@@ -397,13 +407,32 @@ def turn_towards(ch, heading, wanted, tag="  调整朝向："):
 
 def align_to_target(ch, x, y, wanted, max_probes=10):
     """朝向未知时：原地小步右转 + 前进试探，用实际位移方向测出当前朝向，
-    再按规划路线的目标方位 wanted 转向。返回 (heading 或 None, 最新 (x,y))。"""
+    再按规划路线的目标方位 wanted 转向。返回 (heading 或 None, 最新 (x,y))。
+    NocaBridge（mode=on 且 bridge.facing_use=true）有 GetPlayerFacing 时直接用桥接朝向，不用试探走一步；
+    facing_use=false 时仍实测朝向，但把桥接朝向对照打进日志，供校准 bridge.facing_sign / facing_offset_deg。"""
+    br = bridge.get()
+    facing_br = None
+    if br.enabled and br.mode == "on":
+        br.poll()
+        if br.ok() and br.facing() is not None:
+            raw = float(br.facing())
+            sign = float(cfg.get("bridge.facing_sign", 1) or 1)
+            off = float(cfg.get("bridge.facing_offset_deg", 0) or 0)
+            facing_br = (sign * raw + off) % 360.0
+            if bool(cfg.get("bridge.facing_use", False)):
+                log("  🧭 桥接朝向 %.0f°（GetPlayerFacing=%.1f°）→ 目标方位 %.0f°" % (facing_br, raw, wanted))
+                heading_br = turn_towards(ch, facing_br, wanted)
+                return heading_br, (x, y)
     for i in range(max_probes):
         p1, moved = _probe_step(ch, x, y)
         if moved >= PROBE_MIN_MOVE:
             heading = bearing(x, y, p1[0], p1[1])
             log("  🧭 测出当前朝向 %.0f°（试探前进 (%d,%d)→(%d,%d) 位移 %.1f）→ 目标方位 %.0f°" % (
                 heading, x, y, p1[0], p1[1], moved, wanted))
+            if facing_br is not None:
+                log("  🧭 桥接朝向对照 %.0f°（GetPlayerFacing=%.1f°）vs 实测 %.0f° → 差 %+.0f°"
+                    "（校准 bridge.facing_sign / facing_offset_deg 后可设 facing_use=true）" % (
+                        facing_br, float(br.facing() or 0), heading, ang_diff(facing_br, heading)))
             heading = turn_towards(ch, heading, wanted)
             return heading, p1
         # 没走动：可能正面对山壁/树/栏杆 → 原地右转约 40° 再试
@@ -1221,6 +1250,11 @@ def nav_to(ch, tx, ty, stop=STOP_DIST, max_iters=MAX_ITERS):
         log("地图上暂时没找到黄色 ?/! 标记（名字还没加载完/被筛选隐藏）")
 
     pos = ocr_coords(im) or read_pos(ch)
+    br = bridge.get()
+    if br.enabled and br.mode == "on":
+        br.poll()
+        if br.ok() and br.pos():
+            pos = br.pos()          # 桥接坐标比底栏 OCR 更准且不用悬停地图
     if not pos:
         log("✗ 读不到玩家坐标（底栏没显示？）")
         return "error"
