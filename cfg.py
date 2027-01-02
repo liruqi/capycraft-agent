@@ -48,6 +48,8 @@ DEFAULTS = {
     "bridge": {
         "enabled": True,        # false = 完全不用桥接
         "mode": "shadow",       # shadow=只对比日志（不改现有行为）；on=用桥接数据替代视觉/OCR；off=同 disabled
+        "clog_events": True,    # mode=on 时用插件战斗记录事件(clog)替代左下角战斗记录 OCR
+        "events_max": 32,       # 下发插件的 events_max（快照保留最近事件条数，4~64）
         "state_file": "",       # 留空 = <wow_dir>/CustomData/noca_state.json，自动兜底 <wow_dir>/Imports/noca_state.txt
         "cmd_file": "",         # 留空 = <wow_dir>/CustomData/noca_cmd.txt（反向命令：ping/set/dump/on/off）
         "timeout_sec": 1.5,     # 快照多久没更新算失效（回退旧视觉/OCR）

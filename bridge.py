@@ -21,6 +21,8 @@ farm.py / questrun.py 里的用法（mode: shadow=只对比日志，on=使用桥
       hp = br.hp_pct(); target = br.target_name(); ...
   for ev in br.take_events():       # combat_start / combat_end / player_hurt / player_dead / loot_opened / ...
       ...
+  # mode=on 时还有战斗记录事件 clog：{"e":"clog","k":"hurt|hit|miss|death","s":"原始文字"}
+  # （插件监听 CHAT_MSG_COMBAT_* 等战斗记录事件得出，farm.py 用它替代左下角战斗记录 OCR）
 """
 import json
 import os
@@ -352,10 +354,14 @@ def _fmt_state(b):
         lines.append("目标: 无")
     evs = s.get("events") or []
     if evs:
-        lines.append("最近事件(%d): %s" % (len(evs), " | ".join(
-            "%s@%s%s" % (e.get("e"), round(e.get("t") or 0, 1),
-                         ("(%s)" % ",".join("%s=%s" % (k, v) for k, v in e.items() if k not in ("seq", "t", "e"))) if len(e) > 3 else "")
-            for e in evs[-6:])))
+        def _ev_s(e):
+            if e.get("e") == "clog":
+                return "clog:%s@%s" % (e.get("k"), round(e.get("t") or 0, 1))
+            if len(e) > 3:
+                return "%s@%s(%s)" % (e.get("e"), round(e.get("t") or 0, 1),
+                                      ",".join("%s=%s" % (k, v) for k, v in e.items() if k not in ("seq", "t", "e")))
+            return "%s@%s" % (e.get("e"), round(e.get("t") or 0, 1))
+        lines.append("最近事件(%d): %s" % (len(evs), " | ".join(_ev_s(e) for e in evs[-6:])))
     if s.get("cmd"):
         lines.append("最近回执 cmd: %s" % s.get("cmd"))
     return "\n".join(lines)

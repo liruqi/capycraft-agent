@@ -26,15 +26,17 @@
   },
 
   "bridge": {
-    "_comment": "NocaBridge 插件状态桥（AddOns/NocaBridge）：插件把战斗/目标/距离/坐骑/坐标/buff 实时写到 <wow_dir>/CustomData/noca_state.json。enabled=false 完全停用；mode=shadow 只做对比日志（不影响现有视觉/OCR 行为），mode=on 时用桥接数据替代视觉/OCR（读不到/过期自动回退旧逻辑）。timeout_sec=快照多久没更新算失效；rate_in/rate_out=战斗内/脱战插件写快照间隔（秒，启动时通过反向命令下发给插件）。",
+    "_comment": "NocaBridge 插件状态桥（AddOns/NocaBridge）：插件把战斗/目标/距离/坐骑/坐标/buff 以及战斗记录事件(clog: hurt/hit/miss/death) 实时写到 <wow_dir>/CustomData/noca_state.json。enabled=false 完全停用；mode=shadow 只做对比日志（不影响现有视觉/OCR 行为），mode=on 时用桥接数据替代视觉/OCR，其中 clog_events=true 用插件事件替代战斗记录 OCR（不跑 OCR、不点聊天 tab）；读不到/过期自动回退旧逻辑。timeout_sec=快照多久没更新算失效；rate_in/rate_out=战斗内/脱战插件写快照间隔（秒，启动时通过反向命令下发给插件）；events_max=快照保留最近事件条数（4~64）。",
     "enabled": true,
     "mode": "shadow",
+    "clog_events": true,
     "state_file": "",
     "cmd_file": "",
     "timeout_sec": 1.5,
     "log_interval_sec": 5.0,
     "rate_in": 0.1,
-    "rate_out": 0.3
+    "rate_out": 0.3,
+    "events_max": 32
   },
 
   "quest": {

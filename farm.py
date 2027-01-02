@@ -12,9 +12,9 @@
      - 脱战看“是否还在持续掉血”（HP 停止下降 2s = 脱战，不看血满没满）；战斗记录里的白字/红字都含
        战斗与非战斗信息（“你击中X造成N点伤害”白字算输出；“获得能量/效果消失”不算；红字只有“受到伤害”报错；
        距离/朝向报错不在战斗记录里，只有游戏语音；闪躲/招架/格挡/未命中归类为 miss：
-       不算战斗/不算受伤，但算“技能打到怪”的关联记录），所以统一 OCR 解析文字内容：
-       只有“击中/造成伤害”类文字才算战斗；“X死亡了/你杀死了X”= 之前战斗的目标已死 → 刚脱战
-       （除非还在持续掉血 = 同时对抗多个怪）；近战够不着/朝向不对没有文字记录，距离改用动作条按键数字颜色判断
+       不算战斗/不算受伤，但算“技能打到怪”的关联记录）。战斗记录来源：`bridge.mode=on`（且 `bridge.clog_events=true`）
+       时直接用 NocaBridge 插件监听的 1.12 战斗记录事件（clog：hurt/hit/miss/death，毫秒级、不依赖聊天 tab、不跑 OCR），
+       否则回退本地 OCR 逐行解析左下角文字：只有“击中/造成伤害”类文字才算战斗；“X死亡了/你杀死了X”= 之前战斗的目标已死 → 刚脱战（除非还在持续掉血 = 同时对抗多个怪）；近战够不着/朝向不对没有文字记录，距离改用动作条按键数字颜色判断
      - 一旦确认在战斗 → 立即连续动作（keybd_event 直发，毫秒级）：① 人形/熊变猎豹；
        ② 最近在挨打且怪物还没掉血 → 同时按当前循环技能（4 或 2）+ 按 S 后退（直到怪物掉血为止，不限步数）；
        ③ 44442 循环按了多次但战斗记录连续 CLOG_SILENT_SEC(6s) 没有任何关联记录（也没你击中/未命中/报错，
@@ -192,6 +192,8 @@ CLOG_LINE_SIM = 0.62               # 相邻两次 OCR 同一行的相似度阈�
 CHAT_AUTO_SELECT = bool(cfg.get("chat.auto_select_combat_log", True))
 CHAT_TAB_X = int(cfg.get("chat.combat_log_tab_x", 122))   # 聊天框“战斗记录”tab 中心（客户区坐标；1243x1025 校准）
 CHAT_TAB_Y = int(cfg.get("chat.combat_log_tab_y", 752))   # 用户接管游戏时可能切到综合/团队 tab → 启动/暂停恢复后自动点回来
+BRIDGE_CLOG = bool(cfg.get("bridge.clog_events", True))   # mode=on 且桥接新鲜时用 NocaBridge 战斗记录事件替代 OCR
+BRIDGE_CLOG_EVENTS_MAX = int(cfg.get("bridge.events_max", 32))   # 下发插件的 events_max（战斗记录事件多，留足余量）
 RES_CROP = (100, 110, 205, 120)    # 玩家头像框资源条（蓝=人形法力 / 黄=猎豹能量 / 红=熊怒气）
 HEAL_HP = 0.90                     # 脱战后血量低于该比例就变人形回血
 HEAL_STABLE_SEC = 2.0              # 最近一次掉血后超过这么多秒没再掉血 → 可以停下来回血（启动/战斗结束/逃跑后都适用）
@@ -235,6 +237,7 @@ _CLOG_STOP = False
 _CLOG_STARTED = False
 _CLOG_THREAD = None
 _CLOG_LOG = None
+_CLOG_RESET = False            # 下一次 OCR 循环先丢弃上一帧（停用后重新启用时防止把旧画面当新行）
 
 # 不匹配“离得太远/超出范围/必须面对目标/不在视野”：近战够不着或朝向不对时游戏只播语音，
 # 战斗记录里永远不会有这类文字（旧 too_far/facing 分支都是死代码）
@@ -386,10 +389,13 @@ def clog_events_for(prev, lines):
 
 
 def _clog_bg_loop():
-    global _CLOG_LINES
+    global _CLOG_LINES, _CLOG_RESET
     prev = None
     while not _CLOG_STOP:
         try:
+            if _CLOG_RESET:
+                _CLOG_RESET = False
+                prev = None
             if pausectl.is_paused():
                 time.sleep(0.3)
                 continue
@@ -426,8 +432,17 @@ def clog_start(lp=None):
 
 
 def clog_stop():
-    global _CLOG_STOP
+    global _CLOG_STOP, _CLOG_RESET
     _CLOG_STOP = True
+    _CLOG_RESET = True
+
+
+def clog_clear():
+    """清空 OCR 事件队列与最近行缓存（桥接接管战斗记录后调用，避免重新回退 OCR 时处理旧事件）。"""
+    global _CLOG_LINES
+    with _CLOG_LOCK:
+        _CLOG_EVENTS.clear()
+        _CLOG_LINES = []
 
 
 def clog_drain():
@@ -436,6 +451,63 @@ def clog_drain():
         evs = list(_CLOG_EVENTS)
         _CLOG_EVENTS.clear()
     return evs
+
+
+# ---------------- NocaBridge 战斗记录事件（替代战斗记录 OCR） ----------------
+# bridge.mode=on + 快照新鲜 + bridge.clog_events=true 时，不再跑左下角战斗记录 OCR，直接用 NocaBridge 插件从
+# 1.12 战斗记录事件（CHAT_MSG_COMBAT_* / CHAT_MSG_SPELL_* + 目标血量归零）发出的 clog 事件（k=hurt/hit/miss/death）。
+# 事件名本身带方向（谁打谁），无 OCR 延迟、不依赖聊天 tab；快照过期/插件没装自动回退 OCR（惰性启动线程）。
+BR_EVENT_MAX_AGE = 5.0
+_BR_EVQ = []            # [(wall_ts, ev_dict)] 共享缓冲：主循环与回血时的 attacked() 都看这里，不丢事件
+
+
+def clog_from_bridge_active(br):
+    """当前是否由桥接事件接管战斗记录（mode=on + 快照新鲜 + bridge.clog_events=true）。"""
+    return bool(BRIDGE_CLOG and br.enabled and br.mode == "on" and br.fresh())
+
+
+def bridge_events_poll(br):
+    """轮询桥接快照并把新事件（按 seq 去重）放进共享缓冲 _BR_EVQ；不消费缓冲。
+    快照过期时把插件里残留的事件直接丢掉（不当作本轮战斗信号）。"""
+    if not (br.enabled and br.mode != "off"):
+        return
+    br.poll()
+    try:
+        if not br.fresh():
+            br.take_events(max_age=BR_EVENT_MAX_AGE)
+            return
+        evs = br.take_events(max_age=BR_EVENT_MAX_AGE)
+    except Exception:
+        evs = []
+    if evs:
+        ts = time.time()
+        for ev in evs:
+            if isinstance(ev, dict):
+                _BR_EVQ.append((ts, ev))
+
+
+def bridge_events_take():
+    """取走共享缓冲里的全部事件 [(wall_ts, ev_dict)]。"""
+    evs = list(_BR_EVQ)
+    del _BR_EVQ[:]
+    return evs
+
+
+def _ev_is_hurt(ev):
+    """桥接事件是否表示“自己受到伤害”（掉血 player_hurt 或战斗记录 hurt）。"""
+    e = ev.get("e") or ""
+    return e == "player_hurt" or (e == "clog" and ev.get("k") == "hurt")
+
+
+def bridge_clog_event(ev, ts):
+    """桥接事件 → 战斗记录三元组 (ts, kind, text)；不是 clog 或 kind 非法返回 None。
+    kind 与 classify_log_line 一致：hurt / hit / miss / death。"""
+    if not isinstance(ev, dict) or (ev.get("e") or "") != "clog":
+        return None
+    k = str(ev.get("k") or "")
+    if k not in CLOG_RELATED_KINDS:
+        return None
+    return (ts, k, str(ev.get("s") or ""))
 
 
 def combat_active(now, last_hurt_ts, last_hit_ts, last_log_ts):
@@ -2171,7 +2243,13 @@ def human_self_care(ch, lp, heal_target=None, max_rounds=6, buffs=None, buff_gcd
     pausectl.wait_if_paused(lp, log)
 
     def attacked():
-        # 战斗记录 OCR 事件里出现“怪物击中你/你受到伤害”= 遭到攻击（能量/效果消失/死亡等不算）
+        # 遭到攻击：优先看桥接事件（player_hurt 掉血 / clog hurt 战斗记录受到伤害），桥接不可用时回退战斗记录 OCR。
+        # 只查看共享缓冲 _BR_EVQ 不取走 → hurt/hit/death 等事件留给主循环照常处理。
+        br2 = bridge.get()
+        if BRIDGE_CLOG and br2.enabled and br2.mode == "on":
+            bridge_events_poll(br2)
+            if br2.fresh():
+                return any(_ev_is_hurt(ev) for _, ev in _BR_EVQ)
         return any(k == "hurt" for _, k, _ in clog_drain())
 
     hp0 = 0.0
@@ -3081,19 +3159,9 @@ def main():
         time.sleep(1.0)
     ch = mn.Chain()
     ch.refresh()
-    # 启动后自动点开聊天框“战斗记录”tab（用户接管游戏时可能切到别的 tab，战斗记录 OCR 只认战斗记录）
-    if CHAT_AUTO_SELECT:
-        select_combat_log_tab(ch, lp, why="启动后")
-    # 界面识别（血量/目标框）放后台线程持续刷新：主循环只读最新缓存，战斗动作绝不等模型返回
-    try:
-        read_ui(mn.grab(), lp, force=True)      # 启动时同步读一次，拿到初始血量供启动回血判断
-    except Exception as e:
-        log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
-    ui_reader_start(lp)
-    clog_start(lp)          # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/死亡事件）
-
     # ---- NocaBridge 桥接（AddOns/NocaBridge → CustomData/noca_state.json）----
-    # mode=shadow：只打对比日志，不改现有视觉/OCR 行为；mode=on：HP/目标/连击/形态/战斗/坐标优先用桥接（过期自动回退）。
+    # mode=shadow：只打对比日志，不改现有视觉/OCR 行为；mode=on：HP/目标/连击/形态/战斗/坐标/战斗记录事件优先用桥接
+    # （快照过期/没收到自动回退旧视觉/OCR）。先初始化桥接，再决定战斗记录用插件事件还是 OCR。
     br = bridge.get()
     BR_SHADOW_LOG_SEC = float(cfg.get("bridge.log_interval_sec", 5.0) or 5.0)
     last_br_log = 0.0
@@ -3102,7 +3170,8 @@ def main():
         br.poll()
         try:
             br.send_cmd("set", rate_in=float(cfg.get("bridge.rate_in", 0.1)),
-                        rate_out=float(cfg.get("bridge.rate_out", 0.3)))
+                        rate_out=float(cfg.get("bridge.rate_out", 0.3)),
+                        events_max=BRIDGE_CLOG_EVENTS_MAX)
         except Exception:
             pass
         if br.snap:
@@ -3111,6 +3180,26 @@ def main():
         else:
             log("桥接 NocaBridge: 已启用（mode=%s）但还没收到快照 → 需游戏加载 NocaBridge 插件（新装插件要重启游戏）；"
                 "未收到时自动沿用原视觉/OCR" % br.mode, lp)
+    # 战斗记录来源：mode=on + bridge.clog_events=true + 快照新鲜 → 插件 clog 事件（不跑 OCR、不点聊天 tab）；
+    # 否则启动左下角文字 OCR 线程（主循环里桥接失效时惰性启动、恢复后停用）。
+    br_clog_ready = clog_from_bridge_active(br)
+    if br_clog_ready:
+        _st_ev = br.take_events(max_age=10.0)
+        if _st_ev:
+            log("  （忽略启动前积累的 %d 条桥接事件，避免把上一场战斗当成刚开始打架）" % len(_st_ev), lp)
+        log("战斗记录来源：NocaBridge 插件事件 clog（mode=on，不启动战斗记录 OCR、不点聊天 tab）", lp)
+    # 启动后自动点开聊天框“战斗记录”tab（用户接管游戏时可能切到别的 tab；只有走 OCR 时才需要）
+    if CHAT_AUTO_SELECT and not br_clog_ready:
+        select_combat_log_tab(ch, lp, why="启动后")
+    # 界面识别（血量/目标框）放后台线程持续刷新：主循环只读最新缓存，战斗动作绝不等模型返回
+    try:
+        read_ui(mn.grab(), lp, force=True)      # 启动时同步读一次，拿到初始血量供启动回血判断
+    except Exception as e:
+        log("  启动界面识别失败（后台继续重试）: %s" % str(e)[:80], lp)
+    ui_reader_start(lp)
+    if not br_clog_ready:
+        clog_start(lp)      # 战斗记录文字 OCR 后台线程（持续解析左下角文字 → 受击/输出/死亡事件）
+    br_clog_on = br_clog_ready     # 本进程当前是否由桥接事件提供战斗记录（主循环每轮更新）
 
     target_mobs, spawn_points, resolved_quests = resolve_targets(quest_specs, mob_specs, lp)
     if quest_specs and not resolved_quests:
@@ -3255,6 +3344,7 @@ def main():
     _stale_ev = clog_drain()
     if _stale_ev:
         log("  （忽略启动前积累的 %d 条旧战斗记录，避免把上一场战斗当成刚开始打架）" % len(_stale_ev), lp)
+    del _BR_EVQ[:]          # 桥接事件缓冲同样从空开始（启动前残留已在上面的初始 poll 里丢弃）
     if quest_prog_on:
         refresh_quest_progress("启动时")
 
@@ -3262,8 +3352,10 @@ def main():
         paused_dur = pausectl.wait_if_paused(lp, log)   # Alt+Z 暂停：停手等待，不消耗运行时长
         t0 += paused_dur
         if paused_dur >= 1.0 and CHAT_AUTO_SELECT:
-            # 暂停期间用户可能接管游戏切到别的聊天 tab → 恢复后自动切回“战斗记录”
-            select_combat_log_tab(ch, lp, why="暂停恢复后")
+            # 暂停期间用户可能接管游戏切到别的聊天 tab → 恢复后自动切回“战斗记录”（只有走 OCR 时才需要，桥接事件不依赖 tab）
+            br.poll()
+            if not clog_from_bridge_active(br):
+                select_combat_log_tab(ch, lp, why="暂停恢复后")
         if time.time() - t0 >= max_seconds:
             break
         if quest_all_done:
@@ -3298,20 +3390,30 @@ def main():
 
         now = time.time()
         # NocaBridge 桥接：轮询快照（mtime 变了才解析）+ 处理插件事件。
-        # 事件：player_hurt（掉血）→ 立刻记“正在挨打”（不必等视觉模型/OCR）；其余事件先只展示/记日志。
+        # 事件：player_hurt（掉血）→ 立刻记“正在挨打”（不必等视觉模型/OCR）；clog（战斗记录 hurt/hit/miss/death）
+        # → 取代战斗记录 OCR；其余事件展示/记日志。
         br_live = False
         br_ok = False
+        br_clog_evs = []        # 本轮桥接 clog 事件 [(ts, kind, text)]（仅桥接接管战斗记录时使用）
         if br.enabled and br.mode != "off":
             br.poll()
             br_live = br.use()
             br_ok = br.ok()
+            br_clog_on = clog_from_bridge_active(br)
             if br_live:
-                for _ev in br.take_events():
+                bridge_events_poll(br)      # 新事件放进共享缓冲（attacked() 也可查看）
+                for _ts_ev, _ev in bridge_events_take():
                     _e = _ev.get("e") or ""
                     if _e:
-                        br_recent.append(_e)
+                        br_recent.append((_e + ":" + str(_ev.get("k") or "")) if _e == "clog" else _e)
                         if len(br_recent) > 6:
                             del br_recent[0]
+                    if _e == "clog":
+                        if br_clog_on:
+                            _ce = bridge_clog_event(_ev, _ts_ev)
+                            if _ce:
+                                br_clog_evs.append(_ce)
+                        continue
                     if _e == "player_hurt" and br_ok:
                         hurt_hist_note(hurt_hist, now)
                         last_hurt_ts = max(last_hurt_ts, now)
@@ -3328,16 +3430,28 @@ def main():
                         if now - last_log_log > 6.0:
                             last_log_log = now
                             log("  · 桥接：脱战（UnitAffectingCombat=0）", lp)
+        else:
+            br_clog_on = False
+        # 战斗记录 OCR 线程随来源切换：桥接 clog 事件接管期间停掉（省 CPU、不看聊天框），失效时惰性启动回退
+        if br_clog_on:
+            if _CLOG_STARTED and not _CLOG_STOP:
+                clog_stop()
+                clog_clear()
+                log("战斗记录 OCR 已停用：改由 NocaBridge 插件事件 clog 接管", lp)
+        elif (not _CLOG_STARTED) or _CLOG_STOP:
+            clog_start(lp)
         br_combat = bool(br_ok and br.in_combat())
         # 每轮清一次残留按键：切窗口/热键中断丢 keyup 时 Ctrl/Shift/Alt 或 1/S 会卡在游戏里，
         # 之后自动按 1 变成 Ctrl+1 或被忽略 → 放不出技能、攒不上连击点（手动按 1 反而正常）。
         if fast_ready(lp):
             fast_release_stuck(lp)
-        # 战斗记录文字事件（后台 OCR 线程逐行识别并按文字内容分类，见 classify_log_line）：
+        # 战斗记录事件（kind=hurt/hit/miss/death）：
+        #   - 桥接接管（mode=on + 快照新鲜 + bridge.clog_events=true）→ 用插件 clog 事件（CHAT_MSG_* 战斗记录，毫秒级）；
+        #   - 否则回退后台 OCR 线程逐行识别左下角文字（classify_log_line）。
         #   只有“击中/造成伤害”文字才算战斗（白字“你击中X造成N点伤害”算输出；“获得能量/效果消失/X死亡了”不算；
         #   红字只有“受到伤害”算战斗；近战够不着/朝向不对时游戏只有语音提示，战斗记录里没有文字；
         #   “X死亡了/你杀死了X”= 之前战斗的目标已死 → 刚脱战（除非还在持续掉血 = 同时对抗多个怪））。
-        for _ts_ev, kind, ln in clog_drain():
+        for _ts_ev, kind, ln in (br_clog_evs if br_clog_on else clog_drain()):
             if kind in CLOG_RELATED_KINDS:
                 # 战斗记录里有和当前打架相关的记录（打中/被击中/需要面对/未命中/死亡）→ 说明技能/战斗还在被记录，
                 # 重置“按了 44442 却没有任何关联记录”的静默计时（怪不在背后）

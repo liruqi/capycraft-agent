@@ -10,7 +10,7 @@
 
 - **自动农场（`farm.py`）**：按任务或怪物名自动拉怪、输出、拾取、换点、脱战回血
   - 目标校验：模型直接读取目标框的怪物名与血量百分比，只打指定任务怪（错字/多字/同音字容错）
-  - 战斗状态检测：以**是否还在持续掉血**为准——**自身掉血**（HP 相邻两轮降 >0.6%）、**自己打中目标**（目标掉血）、或**战斗记录文字解析出伤害内容** → 任一信号最近 2s 内出现即算战斗中；HP 停止下降 2s 即脱战（不看血满没满）。战斗记录用本地 OCR（RapidOCR，后台线程）**逐行识别文字内容**（颜色分不出来：白字既有“你击中X造成163点伤害”也有“获得了10点能量/效果消失/X死亡了”；红字只有“受到伤害”报错；近战够不着/朝向不对时游戏只有语音提示、战斗记录里没有任何文字，不再解析距离/朝向报错）：只有“击中/造成伤害”类文字算战斗，“获得能量/效果消失/普通聊天”不算；**“X死亡了/你杀死了X” → 之前战斗的目标已死 = 刚脱战**（立即清掉战斗状态、停止后退/按技能，去拾取/回血；除非最近 3s 还在持续掉血 = 同时对抗多个怪，则继续反击）；起手 `c` 精灵火后给 4s 等待窗口，没掉血/没打中就不算战斗；闪躲/招架/格挡/未命中/“没有击中你”归为 `miss`（不算受到伤害/不算战斗，但算“技能打到怪”的关联记录）；“受到…效果的影响”归 `noise`
+  - 战斗状态检测：以**是否还在持续掉血**为准——**自身掉血**（HP 相邻两轮降 >0.6%）、**自己打中目标**（目标掉血）、或**战斗记录文字解析出伤害内容** → 任一信号最近 2s 内出现即算战斗中；HP 停止下降 2s 即脱战（不看血满没满）。战斗记录默认为本地 OCR（RapidOCR，后台线程）**逐行识别文字内容**；**`bridge.mode=on`（且 `bridge.clog_events=true`）时改由 `NocaBridge` 插件直接监听 1.12 战斗记录事件（`CHAT_MSG_COMBAT_*` / `CHAT_MSG_SPELL_*` + 目标血量归零，毫秒级、不依赖聊天 tab、不再跑 OCR）**（颜色分不出来：白字既有“你击中X造成163点伤害”也有“获得了10点能量/效果消失/X死亡了”；红字只有“受到伤害”报错；近战够不着/朝向不对时游戏只有语音提示、战斗记录里没有任何文字，不再解析距离/朝向报错）：只有“击中/造成伤害”类文字算战斗，“获得能量/效果消失/普通聊天”不算；**“X死亡了/你杀死了X” → 之前战斗的目标已死 = 刚脱战**（立即清掉战斗状态、停止后退/按技能，去拾取/回血；除非最近 3s 还在持续掉血 = 同时对抗多个怪，则继续反击）；起手 `c` 精灵火后给 4s 等待窗口，没掉血/没打中就不算战斗；闪躲/招架/格挡/未命中/“没有击中你”归为 `miss`（不算受到伤害/不算战斗，但算“技能打到怪”的关联记录）；“受到…效果的影响”归 `noise`
   - 战斗姿态：未进战斗时名字板偏离屏幕中心自动转身；**起手精灵火 + 技能循环连续执行**——拉怪/开打前先强制确认已在猎豹形态（`ensure_cat_ready`：人形/熊/形态看不清就按猫键并复查资源条；法力不足变不了猫 → 不拉怪不按技能，等回蓝后再打；否则人形按 `1` 只是治疗法术，伤害只剩普通攻击）；**按 `c` 精灵火前必须确认目标框里真的选中了活着的怪**（`ensure_target_for_c`：本地像素 `target_selected_local` 查目标框黄名字/红血条，不靠可能误读的模型缓存——模型偶尔把空目标框报成有目标 HP 100%，按 `c` 空放还误判“目标死亡”；**目标框显示黄色“死亡”字样或红血条空了（`target_dead_local`）→ 不算活目标**，不会对着尸体一直后退+按技能；没选中 → 先 Tab 选最近的怪，Tab 不行再鼠标左键点名字板中心，还是没选中就不按 `c`，避免空放浪费 1.5s 法术 GCD），确认后先按 `c` 精灵火（拉怪后 `PULL_HOLD_SEC=12s` 内不往前走，等怪自己过来），随后豹形态**不再按 `1`（宏）**，改为直接按键循环 **`4`（爪击）×4 次 → `2`（凶猛撕咬）×1 次**，循环往复；战斗中每 **40s** 补一次 `c` 精灵火（占 1.5s 法术 GCD，补完继续循环）；**进入战斗/被怪打后不再左右转**（`combat_lock`：一旦开打，到目标死亡/逃跑放弃前全程不做任何转向/转圈/扫描视角，含目标框短暂为空、战斗中 Tab 换目标之后；缺朝向一律靠按 `S` 后退调整）——若当前是人形/熊，直接按形态键变猎豹并紧接着精灵火/技能循环反击（变身和攻击连成一个动作，不等模型读血量/目标）；**被打之后：最近 `COMBAT_BACK_LATCH_SEC`（=10s，挨打信号间隔 4~8s，避免退两步就断）内挨过打且怪物还没掉血 → 边按当前技能边按 `S` 后退，直到怪物掉血为止（不限步数，`back_until_hit`；不再“最多 3 步”）**——怪物刚掉血（`mob_losing_hp`，`combat.back_hold_sec` 默认 4s）内停止后退原地打；之后若又一直挨打而怪不掉血会再次继续退；没挨打/离得远时绝不后退（越退越远），改为只按循环技能；**目标距离用动作条按键数字颜色判断**（选中目标后：动作条 2/4/5/8 号按钮右上角按键数字**红色=超出距离、白/灰色=在距离内**；`2/4/5` 红 → 怪不在近战距离；`8`（精灵火，30 码）也红 → 连远程也够不着、怪离很远；读不到时退回名字板宽度估算，见 `action_range_state` / `far_range_note`）；**战斗中/起手 `c` 拉到怪后 12s 内绝不主动往前走**（近战怪会自己跑过来，往前走会导致打不到只能挨打）；**刚进入战斗后的 `combat.no_forward_sec`（默认 3s）内也绝不往前走**（包括疑似远程怪判定都先等）；**战斗中够不着怪又离得远（动作条 2/4/5 数字红色；或名字板宽 ≤`combat.far_plate_width`）且 HP 低于回血线 → 不往前走，先变人形给自己回血**（`combat_heal_self`：变人形 → F1 选自己 → 按 `1` 读条 1~2 轮 → Esc 清自己 → 变回猎豹；与脱战回血不同，不会因为“还在挨打”打断，回完再继续打/判断）；唯一允许往前走的情况是**确认疑似远程怪且够不着**——目标头像右上角连击点为 0（像素检测 `combo_points`，最多 5 个红点亮起；有连击点说明已贴身打到这个近战怪，绝不前进）、本场战斗未贴身接触过（`_COMBO["melee_contact"]`）、目标在正前方（否则 2/4/5 变红只是背对问题，靠按 S 后退调朝向），且最近 8s 持续掉血（≥2 次受击且最近 3s 还在掉）+ 动作条判定不在近战距离（2/4/5 红；读不到时看名字板宽 ≤`combat.far_plate_width` 默认 115px）+ 一直打不中，且已过刚进战斗的等待期、HP 不低于回血线（低于线时先回血），才每次小步 `500ms` 往前靠近（间隔 ≥2s，中间继续按技能）；**有连击点/战斗中绝不调用 `reengage` 前进或转身**（近战怪被误判为远程怪而按 W 前进会白挨几秒打）；视野被树木/建筑/地形遮挡时按住左键拖动鼠标调整镜头视角；**44442 循环按了多次（≥3 次）但战斗记录连续 `combat.clog_silent_sec`（默认 6s）没有任何关联记录**（既没有你击中/未命中（闪躲/招架/格挡）/死亡，也没有受到伤害记录）→ 说明怪在屁股后面打你、技能根本没打到 → 同样边按技能边按 `S` 后退（`clog_silent_back`；任何一条关联记录出现 / 目标掉血 / 换目标即清零静默计时，之后每个技能周期都继续退）；**怪物掉血（目标 HP 下降 / 战斗记录“你击中X造成伤害”）后停止后退、原地打**（`mob_losing_hp`，避免引更多怪）；**目标死亡（OCR 战斗记录“X死亡了/你杀死了X”，或目标框显示“死亡”/血条空）后立即按刚脱战处理**（`death_log_clears`：清掉 `engaged/hit_ok/last_hurt_ts/...`、停止后退/按技能、走死亡确认/拾取/回血；除非最近 3s 还在持续掉血 = 同时对抗多个怪，则继续反击，等掉血停了再清）；长时间（4s）没有任何新的掉血/命中/伤害文字会清掉粘滞的战斗标记，不会卡在“按技能/S 后退”的死循环里
   - 精英识别：经 ShaguPlates 姓名板的 `+ / R+ / R` 识别精英，add 到精英直接跑
   - 战斗状态只考虑「打」或「跑」：战斗中不校验任务目标、不拾取、不回血/补 buff；低血量时优先把当前目标打完，战斗结束后再回血、拾取、重新寻找任务目标
@@ -20,7 +20,7 @@
   - **回血 + 常驻 buff 捆绑在同一次“人形态会话”里**（`human_self_care`）：只要切到人形，就只变一次人形 → `F1` 选自己 → 按 `1` 回血（需要回血时）→ **同一次人形态里顺带按完到期的 buff**（每个等 1.8s 公共冷却）→ `Esc` 清目标 → **只变回一次猎豹**；不再“回血完变回猎豹 → 下一轮补 buff 又变人形”来回变身。回血被打断（被攻击/血量下降）→ 立刻变回猎豹反击、本次不补 buff；只补 buff（不回血）时若变人形失败则稍后重试。**回血时默认把需要人形的常驻 buff 全部顺带刷一遍**（`buffs.refresh_with_heal` 默认 `true`：不管 buff 是否到期，也不看启动 4s 缓冲 / 先拾取 / 补 buff 失败冷却——只要切人形回血就一起按完，彻底避免“回血完变回猎豹、下一轮又变人形补 buff”；设 `false` 则回血只带到期的 buff）
   - **按任务进度只打没打完的怪**（`parse_quest_progress` / `read_quest_progress`）：启动时、击杀后（`quest.progress_kill_cooldown_sec`）、定时（`quest.progress_refresh_sec`）以及换刷新区域前，自动按任务日志键（`L`，`keys.quest_log`）打开任务日志 → 全屏 RapidOCR 读进度行（“已杀死瘟疫幼犬：20/20（完成）”“已杀死瘟疫犬：2/5”“已杀死狂怒的瘟疫犬：0/5”，容忍 OCR 少字/错字、左右两栏被拼成一行）→ 算出**哪些任务目标怪已打完、哪些还要打** → 名字校验列表只留未完成的怪、刷新点/区域（`spawn_points`/`clusters`）只留未完成怪的；**当前位置不在未完成怪刷新区域**（离最近未完成区域 > `quest.area_near_radius` 默认 10 格）→ 日志提示并直接前往最近的未完成区域（整圈没怪换区前、Tab 到的全是已完成怪时都判断）；所有目标怪都完成 → 直接结束自动打怪。读不到进度时保持原目标继续打（不会误停）。`quest.progress_enabled=false` 可关闭
   - **拾取（自动拾取一直开着）**：`loot_corpse` 用直发鼠标右键（`right_click_client`，毫秒级；窗口不在前台/失败才回退 NOCA `/mouse/click`）快速点最可能的 ≤6 个点位（名字板锚点下方 + 屏幕中心前方，每点 0.28s）——自动拾取开着时点中尸体即全部拾取，不再 12 点位慢速试探、也不再用视觉模型读聊天框确认（之前 12 点位 NOCA + 最长 60s 模型请求会卡 ~80s，期间挨打/掉血都干等）；挨打/掉血立刻中断
-  - **启动后 / 暂停恢复后自动点开聊天框“战斗记录”tab**（`select_combat_log_tab`：客户区坐标见 `config.json` 的 `chat.combat_log_tab_x/y`，默认 `122,752` 按 1243x1025 校准；用户接管游戏时可能切到“综合/团队”等别的 tab → 战斗记录 OCR 只认“战斗记录”里的文字；`chat.auto_select_combat_log=false` 可关闭）
+  - **启动后 / 暂停恢复后自动点开聊天框“战斗记录”tab**（`select_combat_log_tab`：客户区坐标见 `config.json` 的 `chat.combat_log_tab_x/y`，默认 `122,752` 按 1243x1025 校准；用户接管游戏时可能切到“综合/团队”等别的 tab → 战斗记录 OCR 只认“战斗记录”里的文字；`chat.auto_select_combat_log=false` 可关闭；**`bridge.mode=on` 用插件事件时不需要点 tab，会自动跳过**）
 - **寻路交任务（`questrun.py`）**：查 pfQuest 数据库得到交任务 NPC 坐标 → 开世界地图、底栏悬停 OCR 读玩家坐标 → **启动后先走直线**：立即用 W 试探+小步右转测出当前朝向，按终点直线方位摆正 → **NumLock 自动奔跑 + A/D 纠偏**（只按一次，没动就停掉改 W 分段）→ **同时后台截地图画 7×8 坐标网格交给视觉模型规划避开高山/峡谷的格子路线**（湖水可走），规划好后**直接画在地图截图上**并暂停，用原生弹窗展示路线图让用户手动确认（Enter/按钮=采用规划路线并从当前位置续接途经点；Esc/关闭=继续直线）→ 奔跑中**人形态按一次 `H` 原野疾驰加速**（右上角 buff 图标在就不重复按，消失才再按）；定期关地图截图让视觉模型看**正前方近处有没有陡坡/大树/岩石**（有则提前侧转 75° 绕行），连续没位移判定**被卡住**时问模型往左/右/后绕并转向前进一段
 - **语音 / 自然语言控制**
   - 全局热键 **Alt+C** → 弹出原生输入框，同时监听麦克风做中/英文 STT，识别文字实时填入编辑框，可手动修改，`Enter` 执行；**输入框打开期间自动暂停游戏角色控制**，并把游戏抢走的焦点拉回输入框
@@ -130,7 +130,7 @@ pip install -r requirements.txt
 
 - 必需：`Pillow`、`numpy`、`SoundCard`、`faster-whisper`、`huggingface_hub`
 - 可选：`pypinyin`（任务名同音字容错）、`opencc-python-reimplemented`（繁简转换，需取消 requirements 注释）、`pywin32`（只用于合成测试音）
-- **战斗记录文字识别（自动打怪 `farm.py` 推荐）**：本地轻量 OCR RapidOCR（离线 CPU，每帧约 2s，后台线程跑；没装也能跑，只是无法从战斗记录文字判断输出/受击/朝向报错）：
+- **战斗记录文字识别（自动打怪 `farm.py` 推荐；桥接事件不可用时的回退）**：本地轻量 OCR RapidOCR（离线 CPU，每帧约 2s，后台线程跑；没装也能跑，只是无法从战斗记录文字判断输出/受击/朝向报错）。**`bridge.mode=on` 且 `bridge.clog_events=true` 时战斗记录由 NocaBridge 插件事件提供，不需要装 OCR、也不会启动 OCR 线程**：
   ```
   pip install --target .pydeps rapidocr_onnxruntime opencv-python-headless pyyaml pyclipper
   ```
@@ -248,7 +248,7 @@ python -W ignore cfg.py
 
 | 配置项 | 默认 | 说明 |
 |---|---|---|
-| `chat.auto_select_combat_log` | `true` | `farm.py` 启动后、暂停恢复后自动左键点一次聊天框“战斗记录”tab（用户接管游戏时可能切到综合/团队 tab，战斗记录 OCR 只认“战斗记录”） |
+| `chat.auto_select_combat_log` | `true` | `farm.py` 启动后、暂停恢复后自动左键点一次聊天框“战斗记录”tab（用户接管游戏时可能切到综合/团队 tab，战斗记录 OCR 只认“战斗记录”）；`bridge.mode=on` 用插件事件时自动跳过 |
 | `chat.combat_log_tab_x` | `122` | “战斗记录”tab 中心的窗口**客户区** x 坐标（按 1243x1025 校准；换 UI 布局/分辨率/聊天框位置时改） |
 | `chat.combat_log_tab_y` | `752` | 同上，y 坐标 |
 
@@ -258,12 +258,14 @@ python -W ignore cfg.py
 
 插件把实时游戏状态写进 `<wow_dir>\CustomData\noca_state.json`，`bridge.py` 读取后供 `farm.py` / `questrun.py` 使用。
 `mode` 默认 `shadow`（只输出 `[桥接影子] … | 视觉 … ✓一致/⚠差异` 对比日志，不改任何行为）；确认一致后改为 `on`
-（HP / 目标 / 连击点 / 形态 / 战斗 / 坐标优先用桥接，快照过期或读不到自动回退旧视觉/OCR）。
+（HP / 目标 / 连击点 / 形态 / 战斗 / 坐标优先用桥接，**战斗记录 OCR 由插件 `clog` 事件替代**；快照过期或读不到自动回退旧视觉/OCR——OCR 线程会惰性启动）。
 
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `bridge.enabled` | `true` | 是否启用桥接；`false` 完全停用（不读文件、不发命令） |
-| `bridge.mode` | `"shadow"` | `shadow`=只对比日志；`on`=使用桥接数据；`off`=同停用 |
+| `bridge.mode` | `"shadow"` | `shadow`=只对比日志；`on`=使用桥接数据（含 `clog` 战斗记录事件替代 OCR）；`off`=同停用 |
+| `bridge.clog_events` | `true` | `mode=on` 时用插件 `clog` 事件（hurt/hit/miss/death）替代战斗记录 OCR；`false` = 即使 `mode=on` 也继续用 OCR |
+| `bridge.events_max` | `32` | 启动时下发给插件的 `events_max`（快照保留最近事件条数 4~64，战斗记录事件较密故比插件默认 24 大） |
 | `bridge.state_file` | `""` | 留空 = 自动按顺序找 `CustomData/noca_state.json`、`Imports/noca_state.txt` |
 | `bridge.cmd_file` | `""` | 留空 = `CustomData/noca_cmd.txt`（反向命令通道） |
 | `bridge.timeout_sec` | `1.5` | 快照文件多久没更新算过期（过期即回退旧逻辑） |
@@ -275,7 +277,10 @@ python -W ignore cfg.py
 **已完成接入（`mode=on` 时生效）**：
 
 - `farm.py`：自身 HP、目标 HP、目标是否选中、连击点 `GetComboPoints`、形态 `GetShapeshiftForm`、`UnitAffectingCombat` 战斗状态、坐标 `read_position`；
-  另外 `player_hurt` 事件直接记“正在挨打”（`last_hurt_ts`/`hurt_hist`），不用等视觉模型或战斗记录 OCR。
+  另外 `player_hurt` 事件直接记“正在挨打”（`last_hurt_ts`/`hurt_hist`），不用等视觉模型或战斗记录 OCR；
+  **`clog` 事件（hurt/hit/miss/death）完全替代战斗记录 OCR**：`farm.py` 不再启动 OCR 线程、不点“战斗记录”聊天 tab，
+  同一套 `last_hurt_ts / hit_ok / silent_since / last_death_log_ts` 逻辑照常消费插件事件（回血会话的 `attacked()` 也优先看桥接事件，
+  只查看共享缓冲不消费，事件仍留给主循环处理）。快照过期/插件没加载时自动停用桥接事件并惰性启动 OCR 回退。
 - `questrun.py`：`read_pos` 直接用桥接坐标（不再开图/悬停/OCR，导航每轮更快更稳）；`nav_to` 起点优先用桥接坐标；
   `align_to_target` 在有 `GetPlayerFacing` 时打一行 `🧭 桥接朝向对照 … vs 实测 … → 差 …` 供校准（校准后设 `facing_use=true` 免去“走一步测朝向”）。
 
@@ -447,7 +452,7 @@ python -W ignore pausectl.py --toggle
 ```
 
 运行 `voicecmd.py --listen` 时 **Alt+Z** 已全局绑定，无需另起监听。
-手动暂停状态保存在 `logs/paused.flag`；Alt+C 输入框的临时暂停单独保存在 `logs/typing.flag`（输入框关闭自动清除，异常残留可用 `python pausectl.py --typing-resume` 清理）。`farm.py` / `questrun.py` 每轮都会调用 `pausectl.wait_if_paused()`。`farm.py` 在暂停 ≥1s 恢复后会自动重新点开聊天框“战斗记录”tab（暂停期间手动切过 tab 也能继续 OCR 战斗记录）。
+手动暂停状态保存在 `logs/paused.flag`；Alt+C 输入框的临时暂停单独保存在 `logs/typing.flag`（输入框关闭自动清除，异常残留可用 `python pausectl.py --typing-resume` 清理）。`farm.py` / `questrun.py` 每轮都会调用 `pausectl.wait_if_paused()`。`farm.py` 在暂停 ≥1s 恢复后会自动重新点开聊天框“战斗记录”tab（暂停期间手动切过 tab 也能继续 OCR 战斗记录；`bridge.mode=on` 用插件 `clog` 事件时不依赖聊天 tab，自动跳过）。
 
 ### 单独寻路
 
@@ -472,7 +477,7 @@ python -W ignore questrun.py goto 77 58
 
 ## NocaBridge 插件与桥接协议（v1）
 
-`Interface\AddOns\NocaBridge\`（`NocaBridge.toc` + `NocaBridge.lua`，无依赖，约 590 行）把实时游戏状态写成 JSON 文件；
+`Interface\AddOns\NocaBridge\`（`NocaBridge.toc` + `NocaBridge.lua`，无依赖，约 770 行）把实时游戏状态与战斗记录事件写成 JSON 文件；
 `bridge.py` 读取并对外提供 `in_combat()` / `target_*()` / `pos()` 等接口；`farm.py` / `questrun.py` 由 `bridge.mode` 决定是否采用。
 
 ### 文件通道
@@ -499,7 +504,7 @@ python -W ignore questrun.py goto 77 58
 
 ```json
 {
- "v":1,"addon":"NocaBridge","ver":"1.0.0","seq":12873,"boot":"1735800000-12345","t":12345.68,"wall":1735800123,
+ "v":1,"addon":"NocaBridge","ver":"1.1.0","seq":12873,"boot":"1735800000-12345","t":12345.68,"wall":1735800123,
  "caps":{"np":"4.2.0","sw":"1.5 by Balake","xp":1,"wf":"np","err":0},
  "player":{"name":"角色名","dead":0,"ghost":0,"hp":812,"hpmax":1000,"hp_pct":81.2,
    "power":120,"powermax":300,"ptype":"energy","lvl":60,"form":3,"form_name":"cat",
@@ -538,7 +543,30 @@ python -W ignore questrun.py goto 77 58
 | `events[]` | 事件回调 | 最近 `events_max`（默认 24）条；`seq` 递增，Python 按 `seq` 去重；`t` 为 `GetTime()`（相对登录秒） |
 
 事件类型：`hello`、`combat_start`、`combat_end`、`target_changed`、`player_hurt`（掉血，带 `hp/dmg`）、`player_dead`、`player_alive`、
-`form_changed`、`loot_opened`、`loot_closed`、`zone_changed`、`pong`。
+`form_changed`、`loot_opened`、`loot_closed`、`zone_changed`、`pong`，以及 **`clog`（战斗记录事件，替代 OCR）**：
+`{"seq":9001,"t":12341.9,"e":"clog","k":"hit|hurt|miss|death","s":"你击中缝合傀儡造成163点伤害。"}`。
+
+#### `clog` 战斗记录事件（插件侧映射）
+
+插件注册 1.12 的 `CHAT_MSG_*` 战斗记录事件（与聊天框当前显示哪个 tab 无关、与中文/英文客户端语言无关的“事件名方向”为主、文字为辅），
+统一发成 `e="clog"`，`k` 与 `farm.py` 的 `classify_log_line` 完全一致（`s` 只用于日志展示，Python 只按 `k` 分类）：
+
+| 客户端事件 | 触发 | 发成 |
+|---|---|---|
+| `CHAT_MSG_COMBAT_SELF_HITS` | 你近战/白字击中怪；也含摔落/溺水/营火自伤（文字带“你受到/你承受/you suffer/you take” → hurt） | `hit`（自伤为 `hurt`） |
+| `CHAT_MSG_COMBAT_SELF_MISSES` | 你近战未命中/被闪躲/招架/格挡 | `miss` |
+| `CHAT_MSG_COMBAT_CREATURE_VS_SELF_HITS` | 怪近战击中你 | `hurt` |
+| `CHAT_MSG_COMBAT_CREATURE_VS_SELF_MISSES` | 怪没打中你（你闪躲/招架/格挡） | `miss` |
+| `CHAT_MSG_SPELL_SELF_DAMAGE` | 你的伤害法术命中 / 被抵抗、未命中、闪躲 | `hit` / `miss`（文字含 闪躲/招架/格挡/未命中/抵抗/免疫/miss/dodge/parry/block/resist/evade/immune） |
+| `CHAT_MSG_SPELL_CREATURE_VS_SELF_DAMAGE` | 怪的伤害法术打你 / 被你抵抗、闪躲 | `hurt` / `miss` |
+| `CHAT_MSG_SPELL_PERIODIC_SELF_DAMAGE` | 你身上 DoT 跳伤害（带“伤害/damage/suffer”）；“你受到了…效果的影响”等 debuff 提示忽略 | `hurt` |
+| `CHAT_MSG_SPELL_PERIODIC_CREATURE_DAMAGE` | 怪身上 DoT 跳伤害（你的月火等） | `hit` |
+| `CHAT_MSG_SPELL_DAMAGESHIELDS_ON_SELF` | 荆棘术等伤害盾反弹伤害 | `hit` |
+| `CHAT_MSG_COMBAT_HOSTILE_DEATH` | 附近敌对目标死亡（“X死亡了。/X dies.”） | `death` |
+| `CHAT_MSG_COMBAT_MISC_INFO` | 仅当文字是死亡提示时 | `death` |
+| `UNIT_HEALTH("target")` | 目标血量归零 / `UnitIsDead("target")`（同一 GUID 只发一次，不依赖聊天文字） | `death` |
+
+`clog` 同一种 `k` 最短间隔 0.05s（同帧多段伤害合并成一条，避免刷满事件队列）；`/nb off` 暂停写快照期间也会停止转发 `clog`。
 
 ### Python 侧（`bridge.py`）
 
@@ -564,8 +592,10 @@ python -W ignore bridge.py dump | off | on
 ### 首次启用步骤
 
 1. 确认 `D:\Games\TurtleWoW\Interface\AddOns\NocaBridge\` 下 `NocaBridge.toc`、`NocaBridge.lua` 存在；**重启游戏客户端**（新插件目录需重启才加载；`/reload` 不行）。
-2. 进世界后 `python -W ignore bridge.py status`：应显示 `文件 …\CustomData\noca_state.json（0.xs 前更新，新鲜）` 以及 HP/目标/坐标/区域。
-3. `config.json` 的 `bridge.mode` 先保持默认 `shadow` 跑一场战斗，看日志 `[桥接影子] 桥接: … | 视觉: … ✓一致`；确认一致后改成 `on` 重启 `farm.py`。
+2. 进世界后 `python -W ignore bridge.py status`：应显示 `文件 …\CustomData\noca_state.json（0.xs 前更新，新鲜）` 以及 HP/目标/坐标/区域；打一下怪再看「最近事件」应出现 `clog:hit` / `clog:hurt` / `clog:miss` / `clog:death`（`--json` 可看原始 `k/s`）。
+3. `config.json` 的 `bridge.mode` 先保持默认 `shadow` 跑一场战斗，看日志 `[桥接影子] 桥接: … | 视觉: … ✓一致`（`事件=` 里会显示 `clog:hit` 等插件事件名）；确认一致后改成 `on` 重启 `farm.py`。
+   切到 `on` 后启动日志会打印 `战斗记录来源：NocaBridge 插件事件 clog（mode=on，不启动战斗记录 OCR、不点聊天 tab）`，日志里“受到伤害 / 你击中目标 / 目标死亡”来自插件事件（毫秒级）；
+   若启动时没收到快照或中途快照过期，会自动退回 OCR（日志提示 `战斗记录 OCR 已停用：改由 NocaBridge 插件事件 clog 接管` 或自动启动 OCR 线程）。
 4. 没收到快照时，farm 启动日志会提示 `桥接 NocaBridge: 已启用（mode=…）但还没收到快照 …`，所有功能自动沿用旧视觉/OCR 逻辑。
 
 ## 目录结构
@@ -628,13 +658,15 @@ noca-agent/
 - **血量/目标框交给模型读（异步后台线程）**：玩家框与目标框不再用血条像素颜色估算；裁剪左上角两框送 `qwen3-vl`，一次返回 JSON（自身 HP 百分比、目标名、目标 HP 百分比）。`farm.py` 启动后由后台线程持续刷新（每轮约 2~4s），**主循环只读最近缓存，战斗动作/按 1/后退绝不等模型返回**；只在死亡确认、Tab 校验等必须拿新值的地方同步强制重读；回血读当前血量走缓存、按 `1` 后等后台线程的新一帧（`ui_wait_hp`），不抢模型锁。提示词说明左侧玩家名（`Vaj`）不是目标，避免无目标时误把玩家名当成怪。
 - **姓名板**：ShaguPlates 样式 = 粉红填充 + 右侧纯黑未填充，宽 55~185、高 4~18；精英在等级文字后带 `+` / `R+` / `R`。
 - **战斗状态 `in_combat`**：以“是否还在持续掉血”为准（2s 窗口，`combat_active`）：① 自身掉血（HP 相邻两轮降 >0.6%）；② 自己打中目标（目标掉血，降幅 >1.5% 或持续下降）；③ 战斗记录文字解析出的“伤害文字”（`last_log_ts`）。HP 停止下降 2s 即脱战，不看血满没满。长时间（`COMBAT_IDLE_RESET_SEC=4s`）没有任何新证据会清掉 `engaged/hit_ok` 粘滞标记，防止目标在射程外时永远锁在战斗状态。
-  - **战斗记录文字解析（OCR）** `_clog_bg_loop` / `classify_log_line`：后台线程每 ~3s 截一次左下角文字区 `(0, h-265, 470, h-140)`（已避开动作条，文字区在 h-240~h-158 附近），用本地 **RapidOCR**（纯 CPU，依赖装在项目 `.pydeps/`，见“安装 Python 依赖”）识别成行，与上一帧按相似度对齐找出新行（`clog_new_lines`，聊天记录向上滚动；容忍 OCR 少字/错字；OCR 不可用时自动降级为只用掉血/目标掉血，不影响其他功能）。分类（`classify_log_line`，按文字内容而非颜色）：
+  - **战斗记录来源（`bridge.mode=on` + `bridge.clog_events=true` + 快照新鲜时由插件事件接管，否则回退 OCR）**：
+    - **插件事件（默认推荐）**：`NocaBridge` 监听 `CHAT_MSG_COMBAT_*` / `CHAT_MSG_SPELL_*` 战斗记录事件 + 目标血量归零，发 `clog` 事件（`k=hurt/hit/miss/death`，见「NocaBridge 插件与桥接协议」）；`farm.py` 用 `bridge_events_poll()` 把事件放进共享缓冲 `_BR_EVQ`（`seq` 去重），主循环按 `bridge_clog_event()` 转成与 OCR 相同的 `(ts, kind, text)` 三元组走同一套逻辑；`attacked()`（回血被打断）也查 `_BR_EVQ` 里的 `player_hurt` / `clog hurt`。此时不启动 OCR 线程、不点聊天 tab，桥接失效才惰性启动 OCR 回退、恢复后自动停用并清空 OCR 队列。
+    - **OCR 回退** `_clog_bg_loop` / `classify_log_line`：后台线程每 ~3s 截一次左下角文字区 `(0, h-265, 470, h-140)`（已避开动作条，文字区在 h-240~h-158 附近），用本地 **RapidOCR**（纯 CPU，依赖装在项目 `.pydeps/`，见“安装 Python 依赖”）识别成行，与上一帧按相似度对齐找出新行（`clog_new_lines`，聊天记录向上滚动；容忍 OCR 少字/错字；OCR 不可用时自动降级为只用掉血/目标掉血，不影响其他功能）。分类（`classify_log_line`，按文字内容而非颜色）：
     - `hit`：“你击中X造成N点伤害”/“你…造成…伤害”（白字也算 → 自己确实在输出 → `hit_ok=True`、`last_our_hit_ts`，战斗中）
     - `hurt`：“X击中你造成N点伤害”/“对你造成”/“你受到…伤害”（→ `last_hurt_ts`，被攻击=战斗中）。“发起了攻击。你闪躲开了/招架了/格挡了/没有击中你”归 `miss`（不算挨打/不算战斗，避免误判持续掉血/乱走位；但它是“技能确实打到怪”的关联记录，会重置“按了 44442 却毫无记录”的静默计时）；“你受到了…效果的影响（诅咒/疾病等 debuff）”归 `noise`
     - `death`：“X死亡了/你杀死了X/被击杀/死掉了”（含 OCR 错字“死广了”等）→ **之前战斗的目标已死 = 刚脱战**：`death_log_clears(now, last_hurt_ts)` 若最近 3s 没在持续掉血则清掉战斗状态（`engaged/hit_ok/last_hurt_ts/...`）并停止后退/按技能、走死亡确认/拾取/回血；若仍在持续掉血（同时对抗多个怪）则继续反击，等掉血停止（`DEATH_CLEAR_HOLD_SEC=8s` 窗口内）再清。目标框本地像素 `target_dead_local`（黄色“死亡”字样 / 黄名字但红血条空了）同样判死，不等 OCR
     - `noise`：“获得了N点能量/效果从你身上消失了/普通聊天/时间戳”等 → 忽略，绝不当作战斗依据；距离/朝向报错不在战斗记录里（只有语音），不解析
   - **检测到战斗后不等模型立刻：变猎豹 → 起手精灵火 `c` → `4`×4 + `2`×1 循环反击**；`S` 后退在“最近 10s 内挨过打（`COMBAT_BACK_LATCH_SEC`）”且怪物还没掉血时走，**直到怪物掉血为止（不限步数；`back_until_hit`）**；另外 **44442 循环按了 ≥3 次但战斗记录连续 `combat.clog_silent_sec`（默认 6s）没有任何关联记录 → 怪在背后 → 也按 `S` 后退**（`clog_silent_back(now, silent_since, silent_presses)`：起点在按 4/2 时记录、任何关联记录 `hit/hurt/miss/death`、目标掉血、换目标/击杀都会清零）：怪物掉血（目标 HP 下降 / 战斗记录“你击中”）后 `COMBAT_BACK_HOLD_SEC`（`combat.back_hold_sec` 默认 4s）内停止后退原地打，之后又一直挨打而怪不掉血会继续退；没在挨打/离得远时只按循环技能。**发现自己掉血 → 马上 44442 循环 + 按 S 后退反击，别等**：界面后台线程（`_ui_fetch_locked` 看到 HP 下降）/ OCR 线程（识别到“受到伤害”文字）/ 主循环都会刷新 `_HURT_WALL_TS`（`being_hurt(2.5)` 可查），主循环每轮开头同步为 `last_hurt_ts` → 即使 `hit_ok` 之前为真也立刻进入 `fast_fight`：不先补精灵火（`c` 占 1.5s GCD）、Tab 改用直发按键且挨打时 1.2s 重试（不再等 4s / NOCA 2~3s）、同时 `fast_attack_step` 按 4/2 + 按 S 后退；**目标是否选中/是否死亡以本地像素为准**：`target_selected_local` 要黄名字+红血条，**目标框显示“死亡”/红血条空了（`target_dead_local`）→ 不算活目标**，避免对着尸体一直后退+按技能；读不了才退回模型/OCR 死亡记录（`death_clear_ts` 3s 内强制 `alive=False`）；`alive`、死亡确认、Tab 校验、按 `c` 前都用它；OCR 战斗记录“X死亡了/你杀死了X”且最近没在持续掉血 → 刚脱战，立即清战斗状态并停止后退/攻击（`death_log_clears`；仍在掉血则视为同时对抗多个怪继续反击）；**死亡确认和拾取在正在掉血时直接跳过/中断**（`loot_corpse` 每个点位前检查 `being_hurt`；自动拾取一直开着 → 直发右键快速点 ≤6 个点位，不再用模型读聊天框确认），`need_loot` 在战斗中/挨打时先不捡。**战斗中不主动往前走**：c 拉怪后 12s 内原地等怪过来；**刚进入战斗 `combat.no_forward_sec`（默认 3s）内绝不往前走**；**最近 `COMBAT_RECENT_SEC`（10s）内挨过打即使 2s 战斗窗口刚过期也按“战斗中”对待**（不会刚被怪打就又开始往前走；够不着且怪远、HP 低同样先变人形回血）；**距离判断用动作条按键数字颜色**（`action_range_state(im)`：2/4/5/8 红=超出距离、白=在距离内；2/4/5 红=`out_melee` 不在近战距离，8 也红=`out_all` 连精灵火 30 码也够不着/怪离很远；读不到退回名字板宽度）；**战斗中够不着且怪离得远（动作条 2/4/5 红/名字板宽 ≤`combat.far_plate_width`）且 HP < 回血线 → 不往前走，先变人形给自己回血**（`combat_heal_self` 1~2 轮治疗之触，不会因挨打中断，回完变回猎豹；12s 内不重复回血）；只有疑似远程怪（`ranged_mob_evidence`：目标头像右上角连击点 `combo_points`=0 且本场战斗没贴身接触过 `_COMBO["melee_contact"]=False`、目标在正前方 `facing_ok=True`、最近 8s ≥2 次受击且最近 3s 还在掉血 + 动作条判定不在近战距离（或名字板宽 ≤`combat.far_plate_width` 默认 115px）+ 还没打中过目标）且过了 3s 等待期、血量不低于回血线（或刚回过血）才每次小步 500ms 靠近（间隔 2s）；有连击点（`combo_points(im)>0`，亮起红点，最多 5 点；注意不是玩家头像上方那排换装备插件 1~5）→ 铁定是近战怪，`r_ok` 恒为 False、`reengage` 也禁止前进/转身；拉怪等待（12s）期间怪远且 HP 低也会先变人形回血（`heal_self`，被打断则立刻转反击）。脱战确认前绝不切人形回血，连续 `2s` 无掉血/命中/伤害文字才允许回血。
-  - **启动时丢弃旧战斗记录**：OCR 后台线程在加载模型/查任务库期间积累的上一场战斗文字（“你击中/受到伤害”）在主循环开始前用 `clog_drain()` 全部丢弃，否则第一轮会被误判成刚开打并对旧目标反击。
+  - **启动时丢弃旧战斗记录**：OCR 后台线程或桥接事件缓冲在加载模型/查任务库期间积累的上一场战斗记录（“你击中/受到伤害”）在主循环开始前用 `clog_drain()` / `br.take_events()` 全部丢弃，否则第一轮会被误判成刚开打并对旧目标反击。
 - **打不过就跑**：开打 ≥ 8s 且目标仍 > 35% 血，比较双方每秒掉血比例，**自身掉血速度至少是目标的 1.6 倍**（`outmatched`）才 `flee()`；双方掉血速度差不多（目标快死了）绝不逃。
 - **Esc 弹主菜单**：没目标时按 Esc 会弹出主菜单 → `menu_open()` 用「中央一列至少 4 条宽的深红按钮条」判定（要求 g/b ≤ 30、r−g ≥ 40 且行宽 ≥ 90px，避开红褐色地形、背包和弹窗杂色），确认后自动再按一次 Esc 关掉；背包/弹窗打开时按 Esc 只是关闭它们，不会被误判成主菜单卡住。
 - **形态识别**：玩家头像框资源条颜色 —— 蓝=人形 / 黄=猎豹 / 红=熊（裁剪 `(100,110,205,120)`）。
